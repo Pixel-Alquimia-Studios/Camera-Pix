@@ -420,6 +420,7 @@ fun CameraScreen(
                                     computeHistogram = { showHistogram },
                                     computeZebras = { showZebras },
                                     computePeaking = { showPeaking },
+                                    computeRadar = { desiredZoom >= 15f && currentMode != CameraMode.VIDEO },
                                     onTelemetry = { telemetry = it }
                                 )
                             )
@@ -997,32 +998,47 @@ fun CameraScreen(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 92.dp, end = 14.dp)
-                    .size(84.dp)
+                    .size(width = 88.dp, height = 112.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color.Black.copy(alpha = 0.72f))
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.8f), RoundedCornerShape(10.dp)),
+                    .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.85f), RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                val boxFraction = (1f / digitalScale).coerceIn(0.18f, 0.85f)
+                telemetry.radarThumbnail?.let { radarBmp ->
+                    Image(
+                        bitmap = radarBmp.asImageBitmap(),
+                        contentDescription = "Radar en vivo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                val boxFraction = (1f / digitalScale).coerceIn(0.16f, 0.88f)
                 val primary = MaterialTheme.colorScheme.primary
-                Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-                    drawRect(color = Color.White.copy(alpha = 0.2f), style = Stroke(1.dp.toPx()))
+                Canvas(modifier = Modifier.fillMaxSize()) {
                     val rw = size.width * boxFraction
                     val rh = size.height * boxFraction
                     drawRect(
                         color = primary,
                         topLeft = Offset((size.width - rw) / 2f, (size.height - rh) / 2f),
                         size = Size(rw, rh),
-                        style = Stroke(1.5.dp.toPx())
+                        style = Stroke(2.dp.toPx())
                     )
                 }
-                Text(
-                    text = "RADAR ${desiredZoom.roundToInt()}x",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(vertical = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "RADAR ${desiredZoom.roundToInt()}x",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
