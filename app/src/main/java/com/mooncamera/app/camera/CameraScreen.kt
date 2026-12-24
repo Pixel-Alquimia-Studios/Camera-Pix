@@ -4,9 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
-import android.graphics.Matrix
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
@@ -40,6 +38,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,24 +52,34 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShutterSpeed
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Vibration
+import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -88,6 +97,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -101,20 +111,29 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.mooncamera.app.model.CameraMode
+import com.mooncamera.app.model.CameraPreset
+import com.mooncamera.app.model.GridType
+import com.mooncamera.app.model.PresetStorage
+import com.mooncamera.app.model.TimerOption
+import com.mooncamera.app.model.kelvinToRggb
+import com.mooncamera.app.ui.CameraInspectorDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -133,23 +152,49 @@ private val SHUTTER_PRESETS_NS = listOf(
     8_000_000L to "1/125s",
     16_666_666L to "1/60s",
     33_333_333L to "1/30s",
-    66_666_666L to "1/15s"
+    66_666_666L to "1/15s",
+    125_000_000L to "1/8s",
+    250_000_000L to "1/4s",
+    500_000_000L to "1/2s",
+    1_000_000_000L to "1.0s"
 )
 
 @Composable
-fun CameraScreen() {
+fun CameraScreen(
+    nightVision: Boolean,
+    onToggleNightVision: () -> Unit,
+    volumeShutterFlow: SharedFlow<Unit>
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
+    val motionState = rememberDeviceMotionState()
 
     var camera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+
+    // Mode & Modular Carousel state
+    var currentMode by remember { mutableStateOf(CameraMode.MOON) }
+    var hiddenModes by remember { mutableStateOf(PresetStorage.loadHiddenModes(context)) }
+    val visibleModes = remember(hiddenModes) {
+        CameraMode.entries.filter { it !in hiddenModes }.ifEmpty { listOf(CameraMode.PHOTO) }
+    }
+
+    // Overlays & Tools
+    var gridType by remember { mutableStateOf(GridType.CROSSHAIR) }
+    var showHorizonLevel by remember { mutableStateOf(true) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showInspectorDialog by remember { mutableStateOf(false) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+
+    // Presets
+    var presets by remember { mutableStateOf(PresetStorage.loadPresets(context)) }
 
     // Available back lenses
     var backLenses by remember { mutableStateOf<List<BackLensOption>>(emptyList()) }
     var selectedCameraId by remember { mutableStateOf<String?>(null) }
 
-    // Zoom state (hardware up to hardwareMaxZoom + software digital zoom up to 60x)
+    // Zoom state (hardware + software digital up to 60x)
     var minZoomRatio by remember { mutableFloatStateOf(1f) }
     var hardwareMaxZoom by remember { mutableFloatStateOf(10f) }
     var desiredZoom by remember { mutableFloatStateOf(1f) }
@@ -161,37 +206,40 @@ fun CameraScreen() {
         1f
     }
 
-    // Moon mode, manual exposure (Shutter + ISO) & manual infinity focus
-    var isMoonMode by remember { mutableStateOf(false) }
-    var showReticle by remember { mutableStateOf(true) }
-    var enhanceDetail by remember { mutableStateOf(true) }
-
     // Camera2 manual capabilities
     var manualExposureSupported by remember { mutableStateOf(false) }
     var minExposureTimeNs by remember { mutableLongStateOf(1_000_000L) }
-    var maxExposureTimeNs by remember { mutableLongStateOf(100_000_000L) }
+    var maxExposureTimeNs by remember { mutableLongStateOf(1_000_000_000L) }
     var minIso by remember { mutableIntStateOf(100) }
     var maxIso by remember { mutableIntStateOf(3200) }
-
-    // Manual values for Moon Mode (Looney 11 baseline: 1/250s @ ISO 100)
-    var shutterIndex by remember { mutableIntStateOf(2) } // 1/250s
-    var manualIso by remember { mutableIntStateOf(100) }
-    var manualFocusEnabled by remember { mutableStateOf(false) }
-    var focusDistance by remember { mutableFloatStateOf(0.0f) } // 0.0f = infinity
     var minFocusDistance by remember { mutableFloatStateOf(10.0f) }
 
-    // Fallback EV compensation if manual AE is not supported
+    // Pro / Moon manual parameters
+    var shutterIndex by remember { mutableIntStateOf(2) } // 1/250s
+    var manualIso by remember { mutableIntStateOf(100) }
+    var wbKelvin by remember { mutableIntStateOf(0) } // 0 = Auto WB
+    var manualFocusEnabled by remember { mutableStateOf(true) }
+    var focusDistance by remember { mutableFloatStateOf(0.0f) } // 0.0f = infinity
+
+    // Moon v2 special tools
+    var timerOption by remember { mutableStateOf(TimerOption.TWO) }
+    var gyroTriggerEnabled by remember { mutableStateOf(false) }
+    var stackingEnabled by remember { mutableStateOf(true) }
+    var antiHaloEnabled by remember { mutableStateOf(true) }
+    var enhanceDetail by remember { mutableStateOf(true) }
+
+    // Fallback EV compensation for Foto mode
     var exposureSupported by remember { mutableStateOf(false) }
     var minExposureIndex by remember { mutableIntStateOf(0) }
     var maxExposureIndex by remember { mutableIntStateOf(0) }
     var exposureStepEv by remember { mutableFloatStateOf(0.5f) }
     var currentExposureIndex by remember { mutableIntStateOf(0) }
 
-    // Tap-to-focus indicator state
+    // Tap-to-focus & capture status
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
-
-    // Capture state
     var isCapturing by remember { mutableStateOf(false) }
+    var captureStatusText by remember { mutableStateOf<String?>(null) }
+    var countdownSeconds by remember { mutableIntStateOf(0) }
     var showShutterFlash by remember { mutableStateOf(false) }
     var lastPhotoUri by remember { mutableStateOf<Uri?>(null) }
     var lastPhotoBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -210,13 +258,15 @@ fun CameraScreen() {
         camera?.cameraControl?.setZoomRatio(hwZoom)
     }
 
+    val isManualMode = currentMode == CameraMode.MOON || currentMode == CameraMode.PRO
+
     @OptIn(ExperimentalCamera2Interop::class)
-    fun applyCamera2ManualSettings(cam: Camera?) {
+    fun applyCamera2Settings(cam: Camera?) {
         cam ?: return
         val cam2Control = Camera2CameraControl.from(cam.cameraControl)
         val builder = CaptureRequestOptions.Builder()
 
-        if (isMoonMode && manualExposureSupported) {
+        if (isManualMode && manualExposureSupported) {
             val shutterNs = SHUTTER_PRESETS_NS[shutterIndex].first
                 .coerceIn(minExposureTimeNs, maxExposureTimeNs)
             val iso = manualIso.coerceIn(minIso, maxIso)
@@ -234,7 +284,28 @@ fun CameraScreen() {
             )
         }
 
-        if (manualFocusEnabled) {
+        if (isManualMode && wbKelvin > 0) {
+            builder
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AWB_MODE,
+                    CameraMetadata.CONTROL_AWB_MODE_OFF
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_MODE,
+                    CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_GAINS,
+                    kelvinToRggb(wbKelvin)
+                )
+        } else {
+            builder.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AWB_MODE,
+                CameraMetadata.CONTROL_AWB_MODE_AUTO
+            )
+        }
+
+        if (isManualMode && manualFocusEnabled) {
             builder
                 .setCaptureRequestOption(
                     CaptureRequest.CONTROL_AF_MODE,
@@ -254,12 +325,11 @@ fun CameraScreen() {
         cam2Control.setCaptureRequestOptions(builder.build())
     }
 
-    // Bind CameraX use cases whenever lifecycleOwner or selectedCameraId changes
+    // Bind CameraX
     LaunchedEffect(lifecycleOwner, selectedCameraId) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
-
             if (backLenses.isEmpty()) {
                 backLenses = discoverBackLenses(cameraProvider.availableCameraInfos)
             }
@@ -284,22 +354,19 @@ fun CameraScreen() {
                 camera = boundCamera
                 imageCapture = capture
 
-                readCamera2Capabilities(
-                    boundCamera = boundCamera,
-                    onCapabilities = { aeManual, expRange, isoRange, minFocusDist ->
-                        manualExposureSupported = aeManual
-                        if (expRange != null) {
-                            minExposureTimeNs = expRange.lower
-                            maxExposureTimeNs = expRange.upper
-                        }
-                        if (isoRange != null) {
-                            minIso = isoRange.lower
-                            maxIso = isoRange.upper
-                            manualIso = manualIso.coerceIn(minIso, maxIso)
-                        }
-                        minFocusDistance = minFocusDist
+                readCamera2Capabilities(boundCamera) { aeManual, expRange, isoRange, minFocusDist ->
+                    manualExposureSupported = aeManual
+                    if (expRange != null) {
+                        minExposureTimeNs = expRange.lower
+                        maxExposureTimeNs = expRange.upper
                     }
-                )
+                    if (isoRange != null) {
+                        minIso = isoRange.lower
+                        maxIso = isoRange.upper
+                        manualIso = manualIso.coerceIn(minIso, maxIso)
+                    }
+                    minFocusDistance = minFocusDist
+                }
 
                 val exposureState = boundCamera.cameraInfo.exposureState
                 exposureSupported = exposureState.isExposureCompensationSupported
@@ -310,20 +377,21 @@ fun CameraScreen() {
                     currentExposureIndex = exposureState.exposureCompensationIndex
                 }
 
-                applyCamera2ManualSettings(boundCamera)
+                applyCamera2Settings(boundCamera)
             } catch (e: Exception) {
-                Log.e("MoonCamera", "Error al iniciar la cámara", e)
-                Toast.makeText(context, "Error al iniciar la cámara: ${e.message}", Toast.LENGTH_LONG).show()
+                Log.e("CameraPix", "Error al iniciar la cámara", e)
+                Toast.makeText(context, "Error al iniciar cámara: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(context))
     }
 
-    // Re-apply manual Camera2 settings whenever user adjusts Moon Mode controls
-    LaunchedEffect(isMoonMode, shutterIndex, manualIso, manualFocusEnabled, focusDistance, camera) {
-        applyCamera2ManualSettings(camera)
+    LaunchedEffect(
+        currentMode, shutterIndex, manualIso, wbKelvin, manualFocusEnabled, focusDistance, camera
+    ) {
+        applyCamera2Settings(camera)
     }
 
-    // Observe hardware ZoomState LiveData
+    // Observe hardware ZoomState
     DisposableEffect(camera, lifecycleOwner) {
         val cam = camera
         if (cam == null) {
@@ -340,8 +408,8 @@ fun CameraScreen() {
         }
     }
 
-    // Configure pinch-to-zoom (up to 60x) and tap-to-focus on PreviewView
-    DisposableEffect(camera, minZoomRatio, hardwareMaxZoom, manualFocusEnabled) {
+    // Pinch-to-zoom & tap-to-focus
+    DisposableEffect(camera, minZoomRatio, hardwareMaxZoom, manualFocusEnabled, currentMode) {
         val scaleDetector = ScaleGestureDetector(
             context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -364,18 +432,13 @@ fun CameraScreen() {
                     downY = event.y
                     isMultiTouch = false
                 }
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    isMultiTouch = true
-                }
+                MotionEvent.ACTION_POINTER_DOWN -> isMultiTouch = true
                 MotionEvent.ACTION_UP -> {
                     if (!isMultiTouch && !scaleDetector.isInProgress) {
                         val dx = event.x - downX
                         val dy = event.y - downY
                         if (dx * dx + dy * dy < 400f) {
-                            if (manualFocusEnabled) {
-                                // Switch back to tap AF temporarily if user explicitly taps while in manual focus
-                                manualFocusEnabled = false
-                            }
+                            if (manualFocusEnabled) manualFocusEnabled = false
                             focusPoint = Offset(event.x, event.y)
                             val factory = previewView.meteringPointFactory
                             val point = factory.createPoint(event.x, event.y)
@@ -394,12 +457,9 @@ fun CameraScreen() {
             true
         }
 
-        onDispose {
-            previewView.setOnTouchListener(null)
-        }
+        onDispose { previewView.setOnTouchListener(null) }
     }
 
-    // Auto-hide focus ring after 1.5s
     LaunchedEffect(focusPoint) {
         if (focusPoint != null) {
             delay(1500)
@@ -407,34 +467,134 @@ fun CameraScreen() {
         }
     }
 
-    // Load thumbnail when lastPhotoUri changes
     LaunchedEffect(lastPhotoUri) {
         val uri = lastPhotoUri ?: return@LaunchedEffect
-        lastPhotoBitmap = withContext(Dispatchers.IO) {
-            loadThumbnail(context, uri)
+        lastPhotoBitmap = withContext(Dispatchers.IO) { loadThumbnail(context, uri) }
+    }
+
+    fun triggerCapture() {
+        val capture = imageCapture ?: return
+        if (isCapturing) return
+        isCapturing = true
+
+        coroutineScope.launch {
+            try {
+                // 1. Timer countdown (in Moon mode or if selected)
+                val timerSec = if (currentMode == CameraMode.MOON) timerOption.seconds else 0
+                if (timerSec > 0) {
+                    for (s in timerSec downTo 1) {
+                        countdownSeconds = s
+                        delay(1000)
+                    }
+                    countdownSeconds = 0
+                }
+
+                // 2. Gyro Trigger (wait up to 2.5s for steady hands)
+                if (currentMode == CameraMode.MOON && gyroTriggerEnabled) {
+                    captureStatusText = "Esperando quietud..."
+                    val deadline = System.currentTimeMillis() + 2500L
+                    while (!motionState.isSteady && System.currentTimeMillis() < deadline) {
+                        delay(60)
+                    }
+                }
+
+                // 3. Capture single or burst stack
+                val useStack = currentMode == CameraMode.MOON && stackingEnabled
+                val frameCount = if (useStack) 5 else 1
+
+                if (frameCount == 1 && digitalScale <= 1.01f && currentMode != CameraMode.MOON) {
+                    showShutterFlash = true
+                    delay(100)
+                    showShutterFlash = false
+                    val uri = captureSingleToMediaStore(context, capture)
+                    lastPhotoUri = uri
+                    Toast.makeText(context, "Foto guardada en Galería", Toast.LENGTH_SHORT).show()
+                } else {
+                    val tempFiles = mutableListOf<File>()
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
+
+                    for (i in 0 until frameCount) {
+                        if (frameCount > 1) {
+                            captureStatusText = "Apilando ${i + 1}/$frameCount..."
+                        } else {
+                            captureStatusText = "Procesando..."
+                        }
+                        if (i == 0) {
+                            showShutterFlash = true
+                            delay(90)
+                            showShutterFlash = false
+                        }
+                        val temp = File(context.cacheDir, "pix_${stamp}_$i.jpg")
+                        captureToFile(context, capture, temp)
+                        tempFiles.add(temp)
+                    }
+
+                    captureStatusText = if (frameCount > 1) "Alineando cráteres..." else "Guardando..."
+                    val savedUri = withContext(Dispatchers.IO) {
+                        val bitmaps = tempFiles.map { file ->
+                            BurstProcessor.decodeOrientedAndCropped(file, digitalScale)
+                        }
+                        tempFiles.forEach { it.delete() }
+
+                        var result = if (bitmaps.size > 1) {
+                            BurstProcessor.stackFrames(bitmaps)
+                        } else {
+                            bitmaps.first()
+                        }
+
+                        if (currentMode == CameraMode.MOON && antiHaloEnabled) {
+                            val cleaned = BurstProcessor.removeChromaticHalo(result)
+                            if (cleaned != result) result.recycle()
+                            result = cleaned
+                        }
+
+                        if (currentMode == CameraMode.MOON && enhanceDetail) {
+                            val sharpened = BurstProcessor.enhanceMoonDetail(result)
+                            if (sharpened != result) result.recycle()
+                            result = sharpened
+                        }
+
+                        val uri = saveBitmapToMediaStore(context, result, stamp)
+                        result.recycle()
+                        uri
+                    }
+                    lastPhotoUri = savedUri
+                    Toast.makeText(context, "Foto guardada en Galería", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Log.e("CameraPix", "Error al capturar", e)
+                Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                countdownSeconds = 0
+                captureStatusText = null
+                isCapturing = false
+            }
         }
     }
 
-    fun toggleMoonMode() {
-        val next = !isMoonMode
-        isMoonMode = next
-        if (next) {
-            showReticle = true
-            manualFocusEnabled = true
-            focusDistance = 0.0f // Lock to infinity for crisp moon
-            shutterIndex = 2     // 1/250s
-            manualIso = 100.coerceIn(minIso, maxIso)
-            if (!manualExposureSupported && exposureSupported) {
-                val targetIndex = minExposureIndex
-                currentExposureIndex = targetIndex
-                camera?.cameraControl?.setExposureCompensationIndex(targetIndex)
+    // Listen to physical volume buttons for zero-shake shutter
+    LaunchedEffect(volumeShutterFlow) {
+        volumeShutterFlow.collect {
+            triggerCapture()
+        }
+    }
+
+    fun switchMode(mode: CameraMode) {
+        currentMode = mode
+        when (mode) {
+            CameraMode.MOON -> {
+                gridType = GridType.CROSSHAIR
+                manualFocusEnabled = true
+                focusDistance = 0.0f
+                shutterIndex = 2 // 1/250s
+                manualIso = 100.coerceIn(minIso, maxIso)
             }
-        } else {
-            manualFocusEnabled = false
-            if (!manualExposureSupported && exposureSupported) {
-                val zero = 0.coerceIn(minExposureIndex, maxExposureIndex)
-                currentExposureIndex = zero
-                camera?.cameraControl?.setExposureCompensationIndex(zero)
+            CameraMode.PRO -> {
+                manualFocusEnabled = false
+            }
+            CameraMode.PHOTO -> {
+                manualFocusEnabled = false
+                if (gridType == GridType.CROSSHAIR) gridType = GridType.THIRDS
             }
         }
     }
@@ -445,7 +605,7 @@ fun CameraScreen() {
             .background(Color.Black)
             .systemBarsPadding()
     ) {
-        // Camera Preview with real-time software digital zoom scale beyond hardwareMaxZoom
+        // Camera Preview with real-time software digital zoom scale
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -462,24 +622,84 @@ fun CameraScreen() {
             )
         }
 
-        // Lunar Reticle Overlay
-        if (showReticle) {
+        // Grids & Reticles
+        if (gridType != GridType.NONE) {
+            val accentColor = MaterialTheme.colorScheme.primary
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val center = Offset(size.width / 2f, size.height / 2f)
-                val radius = 56.dp.toPx()
-                val crosshairLen = 14.dp.toPx()
-                val color = if (isMoonMode) Color(0xFFFFD54F).copy(alpha = 0.65f) else Color.White.copy(alpha = 0.45f)
+                when (gridType) {
+                    GridType.THIRDS -> {
+                        val lineColor = Color.White.copy(alpha = 0.35f)
+                        val w3 = size.width / 3f
+                        val h3 = size.height / 3f
+                        drawLine(lineColor, Offset(w3, 0f), Offset(w3, size.height), strokeWidth = 1.dp.toPx())
+                        drawLine(lineColor, Offset(w3 * 2, 0f), Offset(w3 * 2, size.height), strokeWidth = 1.dp.toPx())
+                        drawLine(lineColor, Offset(0f, h3), Offset(size.width, h3), strokeWidth = 1.dp.toPx())
+                        drawLine(lineColor, Offset(0f, h3 * 2), Offset(size.width, h3 * 2), strokeWidth = 1.dp.toPx())
+                    }
+                    GridType.CROSSHAIR -> {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val radius = 56.dp.toPx()
+                        val len = 14.dp.toPx()
+                        val color = accentColor.copy(alpha = 0.65f)
+                        drawCircle(color = color, radius = radius, center = center, style = Stroke(1.5.dp.toPx()))
+                        drawLine(color, Offset(center.x - radius - len, center.y), Offset(center.x - radius + 4.dp.toPx(), center.y), strokeWidth = 1.5.dp.toPx())
+                        drawLine(color, Offset(center.x + radius - 4.dp.toPx(), center.y), Offset(center.x + radius + len, center.y), strokeWidth = 1.5.dp.toPx())
+                        drawLine(color, Offset(center.x, center.y - radius - len), Offset(center.x, center.y - radius + 4.dp.toPx()), strokeWidth = 1.5.dp.toPx())
+                        drawLine(color, Offset(center.x, center.y + radius - 4.dp.toPx()), Offset(center.x, center.y + radius + len), strokeWidth = 1.5.dp.toPx())
+                    }
+                    GridType.NONE -> Unit
+                }
+            }
+        }
 
-                drawCircle(
-                    color = color,
-                    radius = radius,
-                    center = center,
-                    style = Stroke(width = 1.5.dp.toPx())
+        // Artificial Horizon Level Indicator
+        if (showHorizonLevel) {
+            val isLevel = abs(motionState.rollDegrees) < 1.5f
+            val levelColor = if (isLevel) Color(0xFF66BB6A) else Color.White.copy(alpha = 0.45f)
+            Canvas(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(120.dp)
+                    .graphicsLayer(rotationZ = -motionState.rollDegrees)
+            ) {
+                val cy = size.height / 2f
+                drawLine(levelColor, Offset(0f, cy), Offset(28.dp.toPx(), cy), strokeWidth = 2.dp.toPx())
+                drawLine(levelColor, Offset(size.width - 28.dp.toPx(), cy), Offset(size.width, cy), strokeWidth = 2.dp.toPx())
+            }
+        }
+
+        // PiP Radar de Encuadre when zoom >= 15x
+        if (desiredZoom >= 15f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 92.dp, end = 14.dp)
+                    .size(84.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.8f), RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                val boxFraction = (1f / digitalScale).coerceIn(0.18f, 0.85f)
+                val primary = MaterialTheme.colorScheme.primary
+                Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
+                    drawRect(color = Color.White.copy(alpha = 0.2f), style = Stroke(1.dp.toPx()))
+                    val rw = size.width * boxFraction
+                    val rh = size.height * boxFraction
+                    drawRect(
+                        color = primary,
+                        topLeft = Offset((size.width - rw) / 2f, (size.height - rh) / 2f),
+                        size = Size(rw, rh),
+                        style = Stroke(1.5.dp.toPx())
+                    )
+                }
+                Text(
+                    text = "RADAR ${desiredZoom.roundToInt()}x",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
                 )
-                drawLine(color, Offset(center.x - radius - crosshairLen, center.y), Offset(center.x - radius + 4.dp.toPx(), center.y), strokeWidth = 1.5.dp.toPx())
-                drawLine(color, Offset(center.x + radius - 4.dp.toPx(), center.y), Offset(center.x + radius + crosshairLen, center.y), strokeWidth = 1.5.dp.toPx())
-                drawLine(color, Offset(center.x, center.y - radius - crosshairLen), Offset(center.x, center.y - radius + 4.dp.toPx()), strokeWidth = 1.5.dp.toPx())
-                drawLine(color, Offset(center.x, center.y + radius - 4.dp.toPx()), Offset(center.x, center.y + radius + crosshairLen), strokeWidth = 1.5.dp.toPx())
             }
         }
 
@@ -496,6 +716,36 @@ fun CameraScreen() {
             )
         }
 
+        // Countdown overlay
+        if (countdownSeconds > 0) {
+            Text(
+                text = "$countdownSeconds",
+                color = MaterialTheme.colorScheme.primary,
+                fontSize = 72.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
+        // Capture / Stacking status pill
+        captureStatusText?.let { status ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(top = 150.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = status,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp
+                )
+            }
+        }
+
         // Shutter flash overlay
         AnimatedVisibility(
             visible = showShutterFlash,
@@ -503,19 +753,15 @@ fun CameraScreen() {
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.White.copy(alpha = 0.55f))
-            )
+            Box(modifier = Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.55f)))
         }
 
-        // Top Bar: Moon Mode, Zoom Badge, Infinity Focus, Detail Enhance, Reticle
+        // TOP BAR
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .background(Color.Black.copy(alpha = 0.5f))
+                .background(Color.Black.copy(alpha = 0.52f))
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
             Row(
@@ -523,41 +769,14 @@ fun CameraScreen() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FilterChip(
-                    selected = isMoonMode,
-                    onClick = { toggleMoonMode() },
-                    label = {
-                        Text(
-                            text = if (isMoonMode) "Modo Luna ON" else "Modo Luna",
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Default.NightsStay,
-                            contentDescription = "Modo Luna",
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary,
-                        containerColor = Color.Black.copy(alpha = 0.6f),
-                        labelColor = Color.White,
-                        iconColor = Color.White
-                    )
-                )
-
-                // Current / Max zoom badge
+                // Zoom Badge
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black.copy(alpha = 0.65f))
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
-                    val digitalSuffix = if (digitalScale > 1.01f) " (Digital)" else ""
+                    val digitalSuffix = if (digitalScale > 1.01f) " Digital" else ""
                     Text(
                         text = String.format(Locale.US, "%.1fx / %.0fx%s", desiredZoom, effectiveMaxZoom, digitalSuffix),
                         color = MaterialTheme.colorScheme.primary,
@@ -566,56 +785,121 @@ fun CameraScreen() {
                     )
                 }
 
+                // Quick Top Tools
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Focus Infinity toggle
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (manualFocusEnabled) MaterialTheme.colorScheme.primary
-                                else Color.White.copy(alpha = 0.15f)
-                            )
-                            .clickable {
-                                manualFocusEnabled = !manualFocusEnabled
-                                if (manualFocusEnabled) focusDistance = 0.0f
+                    if (currentMode == CameraMode.MOON) {
+                        // Timer chip
+                        SmallToggleChip(
+                            text = timerOption.label,
+                            active = timerOption != TimerOption.OFF,
+                            icon = Icons.Default.Timer,
+                            onClick = {
+                                val nextIdx = (TimerOption.entries.indexOf(timerOption) + 1) % TimerOption.entries.size
+                                timerOption = TimerOption.entries[nextIdx]
                             }
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        // Gyro Trigger chip
+                        SmallToggleChip(
+                            text = "Quieto",
+                            active = gyroTriggerEnabled,
+                            icon = Icons.Default.Vibration,
+                            onClick = { gyroTriggerEnabled = !gyroTriggerEnabled }
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        // Stacking 5x chip
+                        SmallToggleChip(
+                            text = "5x",
+                            active = stackingEnabled,
+                            icon = Icons.Default.Layers,
+                            onClick = { stackingEnabled = !stackingEnabled }
+                        )
+                    }
+
+                    if (isManualMode) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (manualFocusEnabled) MaterialTheme.colorScheme.primary
+                                    else Color.White.copy(alpha = 0.15f)
+                                )
+                                .clickable {
+                                    manualFocusEnabled = !manualFocusEnabled
+                                    if (manualFocusEnabled) focusDistance = 0.0f
+                                }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = if (manualFocusEnabled) "MF ∞" else "AF",
+                                color = if (manualFocusEnabled) Color.Black else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val nextIdx = (GridType.entries.indexOf(gridType) + 1) % GridType.entries.size
+                            gridType = GridType.entries[nextIdx]
+                        },
+                        modifier = Modifier.size(34.dp)
                     ) {
-                        Text(
-                            text = if (manualFocusEnabled) "MF ∞" else "AF",
-                            color = if (manualFocusEnabled) Color.Black else Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
+                        Icon(
+                            imageVector = Icons.Default.GridOn,
+                            contentDescription = "Cuadrícula",
+                            tint = if (gridType != GridType.NONE) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.6f),
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 
                     IconButton(
-                        onClick = { enhanceDetail = !enhanceDetail },
-                        modifier = Modifier.size(36.dp)
+                        onClick = { showSettingsDialog = true },
+                        modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.AutoFixHigh,
-                            contentDescription = "Nitidez de cráteres",
-                            tint = if (enhanceDetail) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.5f),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { showReticle = !showReticle },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CenterFocusStrong,
-                            contentDescription = "Mostrar guía",
-                            tint = if (showReticle) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.5f),
-                            modifier = Modifier.size(20.dp)
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Ajustes",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
 
-            // Show lens selector if Xiaomi exposes more than 1 back camera
+            // Secondary Moon Toggles + Back Lens Selector
+            if (currentMode == CameraMode.MOON) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SmallToggleChip(
+                        text = "Anti-Halo",
+                        active = antiHaloEnabled,
+                        icon = Icons.Default.CenterFocusStrong,
+                        onClick = { antiHaloEnabled = !antiHaloEnabled }
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    SmallToggleChip(
+                        text = "Nitidez Cráter",
+                        active = enhanceDetail,
+                        icon = Icons.Default.AutoFixHigh,
+                        onClick = { enhanceDetail = !enhanceDetail }
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    SmallToggleChip(
+                        text = "Visión Roja",
+                        active = nightVision,
+                        icon = Icons.Default.NightsStay,
+                        onClick = onToggleNightVision
+                    )
+                }
+            }
+
             if (backLenses.size > 1) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
@@ -651,18 +935,66 @@ fun CameraScreen() {
             }
         }
 
-        // Bottom Controls Panel
+        // BOTTOM CONTROLS PANEL
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
-                .background(Color.Black.copy(alpha = 0.62f))
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .background(Color.Black.copy(alpha = 0.65f))
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Manual Shutter & ISO when Moon Mode + Manual AE are active
-            if (isMoonMode && manualExposureSupported) {
-                // Shutter speed slider
+            // Pro Presets Bar
+            if (currentMode == CameraMode.PRO) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    presets.forEach { preset ->
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .clickable {
+                                    shutterIndex = preset.shutterIndex.coerceIn(0, SHUTTER_PRESETS_NS.lastIndex)
+                                    manualIso = preset.iso.coerceIn(minIso, maxIso)
+                                    wbKelvin = preset.kelvin
+                                    manualFocusEnabled = preset.manualFocus
+                                    focusDistance = preset.focusDistance
+                                    Toast.makeText(context, "Preset: ${preset.name}", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(text = preset.name, color = Color.White, fontSize = 11.sp)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                            .clickable { showSavePresetDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.BookmarkAdd,
+                                contentDescription = "Guardar Preset",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Guardar", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+            }
+
+            // Manual Shutter & ISO (Moon + Pro)
+            if (isManualMode && manualExposureSupported) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -671,7 +1003,7 @@ fun CameraScreen() {
                         imageVector = Icons.Default.ShutterSpeed,
                         contentDescription = "Velocidad",
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
@@ -679,14 +1011,14 @@ fun CameraScreen() {
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.width(56.dp)
+                        modifier = Modifier.width(52.dp)
                     )
                     Slider(
                         value = shutterIndex.toFloat(),
                         onValueChange = { shutterIndex = it.roundToInt().coerceIn(0, SHUTTER_PRESETS_NS.lastIndex) },
                         valueRange = 0f..SHUTTER_PRESETS_NS.lastIndex.toFloat(),
                         steps = SHUTTER_PRESETS_NS.size - 2,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).height(30.dp),
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.primary,
                             activeTrackColor = MaterialTheme.colorScheme.primary
@@ -694,7 +1026,6 @@ fun CameraScreen() {
                     )
                 }
 
-                // ISO slider
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -703,7 +1034,7 @@ fun CameraScreen() {
                         imageVector = Icons.Default.Brightness6,
                         contentDescription = "ISO",
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
@@ -711,25 +1042,59 @@ fun CameraScreen() {
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.width(56.dp)
+                        modifier = Modifier.width(52.dp)
                     )
-                    val maxSliderIso = maxIso.coerceAtMost(1600).coerceAtLeast(minIso + 50)
+                    val maxSliderIso = maxIso.coerceAtMost(3200).coerceAtLeast(minIso + 50)
                     Slider(
                         value = manualIso.toFloat(),
                         onValueChange = {
-                            val snapped = ((it / 50f).roundToInt() * 50).coerceIn(minIso, maxSliderIso)
-                            manualIso = snapped
+                            manualIso = ((it / 50f).roundToInt() * 50).coerceIn(minIso, maxSliderIso)
                         },
                         valueRange = minIso.toFloat()..maxSliderIso.toFloat(),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).height(30.dp),
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.primary,
                             activeTrackColor = MaterialTheme.colorScheme.primary
                         )
                     )
                 }
+
+                // WB Kelvin slider in Pro mode
+                if (currentMode == CameraMode.PRO) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WbSunny,
+                            contentDescription = "WB",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (wbKelvin == 0) "AWB" else "${wbKelvin}K",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.width(52.dp)
+                        )
+                        Slider(
+                            value = if (wbKelvin == 0) 2400f else wbKelvin.toFloat(),
+                            onValueChange = { v ->
+                                wbKelvin = if (v < 2500f) 0 else ((v / 100f).roundToInt() * 100).coerceIn(2500, 7500)
+                            },
+                            valueRange = 2400f..7500f,
+                            modifier = Modifier.weight(1f).height(30.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.secondary,
+                                activeTrackColor = MaterialTheme.colorScheme.secondary
+                            )
+                        )
+                    }
+                }
             } else if (exposureSupported && maxExposureIndex > minExposureIndex) {
-                // Fallback EV slider when Moon Mode is OFF or device doesn't support manual AE
+                // Quick EV slider in Foto mode
                 val evValue = currentExposureIndex * exposureStepEv
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -739,14 +1104,14 @@ fun CameraScreen() {
                         imageVector = Icons.Default.Brightness6,
                         contentDescription = "Exposición",
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = String.format(Locale.US, "%+.1f EV", evValue),
                         color = Color.White,
                         fontSize = 11.sp,
-                        modifier = Modifier.width(56.dp)
+                        modifier = Modifier.width(52.dp)
                     )
                     Slider(
                         value = currentExposureIndex.toFloat(),
@@ -756,7 +1121,7 @@ fun CameraScreen() {
                             camera?.cameraControl?.setExposureCompensationIndex(idx)
                         },
                         valueRange = minExposureIndex.toFloat()..maxExposureIndex.toFloat(),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).height(30.dp),
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.primary,
                             activeTrackColor = MaterialTheme.colorScheme.primary
@@ -765,8 +1130,8 @@ fun CameraScreen() {
                 }
             }
 
-            // Fine Infinity Focus slider when Manual Focus is enabled
-            if (manualFocusEnabled) {
+            // Fine Infinity Focus slider when MF is active
+            if (isManualMode && manualFocusEnabled) {
                 val maxFineFocus = minFocusDistance.coerceAtMost(1.0f)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -777,13 +1142,13 @@ fun CameraScreen() {
                         color = MaterialTheme.colorScheme.secondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.width(62.dp)
+                        modifier = Modifier.width(58.dp)
                     )
                     Slider(
                         value = focusDistance.coerceIn(0f, maxFineFocus),
                         onValueChange = { focusDistance = it },
                         valueRange = 0f..maxFineFocus,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).height(30.dp),
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.secondary,
                             activeTrackColor = MaterialTheme.colorScheme.secondary
@@ -792,22 +1157,16 @@ fun CameraScreen() {
                 }
             }
 
-            // Quick Zoom Presets up to 60x
-            val presets = remember(minZoomRatio, effectiveMaxZoom) {
-                listOf(
-                    1f to "1x",
-                    5f to "5x",
-                    10f to "10x",
-                    30f to "30x",
-                    effectiveMaxZoom to "60x"
-                )
+            // Quick Zoom Presets (1x..60x)
+            val presetsZoom = remember(minZoomRatio, effectiveMaxZoom) {
+                listOf(1f to "1x", 5f to "5x", 10f to "10x", 30f to "30x", effectiveMaxZoom to "60x")
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
-                presets.forEach { (ratio, label) ->
+                presetsZoom.forEach { (ratio, label) ->
                     val isSelected = abs(desiredZoom - ratio) < (if (ratio >= 10f) 1.5f else 0.3f)
                     Box(
                         modifier = Modifier
@@ -817,21 +1176,19 @@ fun CameraScreen() {
                                 else Color.White.copy(alpha = 0.15f)
                             )
                             .clickable { applyZoom(ratio) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = label,
                             color = if (isSelected) Color.Black else Color.White,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // Smooth Quadratic Zoom Slider (1x..60x)
+            // Quadratic Zoom Slider
             val sliderProgress = remember(desiredZoom, minZoomRatio, effectiveMaxZoom) {
                 val span = (effectiveMaxZoom - minZoomRatio).coerceAtLeast(1f)
                 sqrt(((desiredZoom - minZoomRatio) / span).coerceIn(0f, 1f))
@@ -841,11 +1198,10 @@ fun CameraScreen() {
                 value = sliderProgress,
                 onValueChange = { t ->
                     val span = (effectiveMaxZoom - minZoomRatio).coerceAtLeast(1f)
-                    val target = minZoomRatio + span * (t * t)
-                    applyZoom(target)
+                    applyZoom(minZoomRatio + span * (t * t))
                 },
                 valueRange = 0f..1f,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(28.dp),
                 colors = SliderDefaults.colors(
                     thumbColor = Color.White,
                     activeTrackColor = Color.White,
@@ -853,9 +1209,37 @@ fun CameraScreen() {
                 )
             )
 
-            Spacer(modifier = Modifier.height(4.dp))
+            // Modular Mode Carousel
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                visibleModes.forEach { mode ->
+                    val selected = mode == currentMode
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                else Color.Transparent
+                            )
+                            .clickable { switchMode(mode) }
+                            .padding(horizontal = 14.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = mode.label,
+                            color = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f),
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
 
-            // Capture Row: Thumbnail | Shutter Button | Spacer
+            // Capture Row: Thumbnail | Shutter | Night Vision Quick Button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -863,7 +1247,7 @@ fun CameraScreen() {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(52.dp)
+                        .size(50.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color.White.copy(alpha = 0.15f))
                         .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
@@ -891,7 +1275,7 @@ fun CameraScreen() {
                             imageVector = Icons.Default.PhotoLibrary,
                             contentDescription = "Galería",
                             tint = Color.White.copy(alpha = 0.6f),
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
@@ -899,52 +1283,182 @@ fun CameraScreen() {
                 val shutterAlpha by animateFloatAsState(if (isCapturing) 0.5f else 1f, label = "shutter")
                 Box(
                     modifier = Modifier
-                        .size(72.dp)
+                        .size(68.dp)
                         .alpha(shutterAlpha)
                         .clip(CircleShape)
                         .border(4.dp, Color.White, CircleShape)
                         .padding(6.dp)
                         .clip(CircleShape)
-                        .background(if (isMoonMode) MaterialTheme.colorScheme.primary else Color.White)
-                        .clickable(enabled = !isCapturing && imageCapture != null) {
-                            val capture = imageCapture ?: return@clickable
-                            isCapturing = true
-                            coroutineScope.launch {
-                                showShutterFlash = true
-                                delay(120)
-                                showShutterFlash = false
-                            }
-                            takePhoto(
-                                context = context,
-                                imageCapture = capture,
-                                digitalScale = digitalScale,
-                                applyPostProcess = isMoonMode && enhanceDetail,
-                                scope = coroutineScope,
-                                onSuccess = { uri ->
-                                    isCapturing = false
-                                    lastPhotoUri = uri
-                                    Toast.makeText(context, "Foto guardada en Galería", Toast.LENGTH_SHORT).show()
-                                },
-                                onError = { msg ->
-                                    isCapturing = false
-                                    Toast.makeText(context, "Error: $msg", Toast.LENGTH_LONG).show()
-                                }
-                            )
-                        },
+                        .background(if (isManualMode) MaterialTheme.colorScheme.primary else Color.White)
+                        .clickable(enabled = !isCapturing && imageCapture != null) { triggerCapture() },
                     contentAlignment = Alignment.Center
                 ) {
                     if (isCapturing) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier.size(26.dp),
                             color = Color.Black,
                             strokeWidth = 3.dp
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.size(52.dp))
+                Spacer(modifier = Modifier.size(50.dp))
             }
         }
+    }
+
+    // Settings / Modularity Dialog
+    if (showSettingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showSettingsDialog = false },
+            title = { Text("Ajustes de Camera Pix", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleNightVision() }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(checked = nightVision, onCheckedChange = { onToggleNightVision() })
+                        Text("Modo Visión Nocturna (UI Roja)")
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showHorizonLevel = !showHorizonLevel }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(checked = showHorizonLevel, onCheckedChange = { showHorizonLevel = it })
+                        Text("Nivel de horizonte artificial")
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Modos visibles en carrusel:", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    CameraMode.entries.forEach { mode ->
+                        val isVisible = mode !in hiddenModes
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val next = hiddenModes.toMutableSet()
+                                    if (isVisible && visibleModes.size > 1) {
+                                        next.add(mode)
+                                    } else {
+                                        next.remove(mode)
+                                    }
+                                    hiddenModes = next
+                                    PresetStorage.saveHiddenModes(context, next)
+                                    if (currentMode in next) {
+                                        switchMode(CameraMode.entries.first { it !in next })
+                                    }
+                                },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = isVisible, onCheckedChange = null)
+                            Text(mode.label)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    TextButton(
+                        onClick = {
+                            showSettingsDialog = false
+                            showInspectorDialog = true
+                        }
+                    ) {
+                        Text("Abrir Camera2 Inspector (Hardware)")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSettingsDialog = false }) {
+                    Text("Listo")
+                }
+            }
+        )
+    }
+
+    // Save Preset Dialog
+    if (showSavePresetDialog) {
+        var presetName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSavePresetDialog = false },
+            title = { Text("Guardar Preset Pro") },
+            text = {
+                OutlinedTextField(
+                    value = presetName,
+                    onValueChange = { presetName = it },
+                    label = { Text("Nombre (ej. Luna Nítida)") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = presetName.trim()
+                        if (trimmed.isNotEmpty()) {
+                            val newPreset = CameraPreset(
+                                name = trimmed,
+                                shutterIndex = shutterIndex,
+                                iso = manualIso,
+                                kelvin = wbKelvin,
+                                manualFocus = manualFocusEnabled,
+                                focusDistance = focusDistance
+                            )
+                            val updated = presets + newPreset
+                            presets = updated
+                            PresetStorage.savePresets(context, updated)
+                            Toast.makeText(context, "Preset guardado", Toast.LENGTH_SHORT).show()
+                        }
+                        showSavePresetDialog = false
+                    }
+                ) { Text("Guardar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSavePresetDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (showInspectorDialog) {
+        CameraInspectorDialog(onDismiss = { showInspectorDialog = false })
+    }
+}
+
+@Composable
+private fun SmallToggleChip(
+    text: String,
+    active: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(
+                if (active) MaterialTheme.colorScheme.primary
+                else Color.White.copy(alpha = 0.14f)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = text,
+            tint = if (active) Color.Black else Color.White,
+            modifier = Modifier.size(13.dp)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = text,
+            color = if (active) Color.Black else Color.White,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 
@@ -975,11 +1489,7 @@ private fun discoverBackLenses(cameraInfos: List<CameraInfo>): List<BackLensOpti
         if (facing != CameraCharacteristics.LENS_FACING_BACK) return@mapNotNull null
         val focal = cam2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             ?.firstOrNull() ?: 0f
-        BackLensOption(
-            cameraId = cam2.cameraId,
-            focalLengthMm = focal,
-            label = ""
-        )
+        BackLensOption(cameraId = cam2.cameraId, focalLengthMm = focal, label = "")
     }
         .sortedBy { it.focalLengthMm }
         .mapIndexed { idx, item ->
@@ -1002,204 +1512,70 @@ private fun buildCameraSelector(selectedCameraId: String?): CameraSelector {
         .build()
 }
 
-private fun takePhoto(
+private suspend fun captureSingleToMediaStore(
     context: Context,
-    imageCapture: ImageCapture,
-    digitalScale: Float,
-    applyPostProcess: Boolean,
-    scope: kotlinx.coroutines.CoroutineScope,
-    onSuccess: (Uri?) -> Unit,
-    onError: (String) -> Unit
-) {
+    imageCapture: ImageCapture
+): Uri? = suspendCancellableCoroutine { cont ->
     val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
+    val values = createMediaStoreValues(name)
+    val options = ImageCapture.OutputFileOptions.Builder(
+        context.contentResolver,
+        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+        values
+    ).build()
 
-    if (digitalScale <= 1.01f && !applyPostProcess) {
-        val contentValues = createMediaStoreValues(name)
-        val outputOptions = ImageCapture.OutputFileOptions.Builder(
-            context.contentResolver,
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            contentValues
-        ).build()
-
-        imageCapture.takePicture(
-            outputOptions,
-            ContextCompat.getMainExecutor(context),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    onSuccess(outputFileResults.savedUri)
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    Log.e("MoonCamera", "Error al capturar foto", exception)
-                    onError(exception.message ?: "No se pudo guardar la foto")
-                }
+    imageCapture.takePicture(
+        options,
+        ContextCompat.getMainExecutor(context),
+        object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                cont.resume(outputFileResults.savedUri)
             }
-        )
-    } else {
-        val tempFile = File(context.cacheDir, "temp_moon_$name.jpg")
-        val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
 
-        imageCapture.takePicture(
-            outputOptions,
-            ContextCompat.getMainExecutor(context),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            val savedUri = processAndSaveToMediaStore(
-                                context = context,
-                                tempFile = tempFile,
-                                name = name,
-                                digitalScale = digitalScale,
-                                applyPostProcess = applyPostProcess
-                            )
-                            withContext(Dispatchers.Main) {
-                                onSuccess(savedUri)
-                            }
-                        } catch (e: Exception) {
-                            Log.e("MoonCamera", "Error al procesar foto", e)
-                            withContext(Dispatchers.Main) {
-                                onError(e.message ?: "Error al procesar la imagen")
-                            }
-                        } finally {
-                            tempFile.delete()
-                        }
-                    }
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    tempFile.delete()
-                    Log.e("MoonCamera", "Error al capturar foto", exception)
-                    onError(exception.message ?: "No se pudo guardar la foto")
-                }
+            override fun onError(exception: ImageCaptureException) {
+                cont.resumeWithException(exception)
             }
-        )
-    }
+        }
+    )
 }
 
-private fun processAndSaveToMediaStore(
+private suspend fun captureToFile(
     context: Context,
-    tempFile: File,
-    name: String,
-    digitalScale: Float,
-    applyPostProcess: Boolean
-): Uri? {
-    val exif = ExifInterface(tempFile.absolutePath)
-    val orientation = exif.getAttributeInt(
-        ExifInterface.TAG_ORIENTATION,
-        ExifInterface.ORIENTATION_NORMAL
+    imageCapture: ImageCapture,
+    file: File
+) = suspendCancellableCoroutine<Unit> { cont ->
+    val options = ImageCapture.OutputFileOptions.Builder(file).build()
+    imageCapture.takePicture(
+        options,
+        ContextCompat.getMainExecutor(context),
+        object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                cont.resume(Unit)
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                cont.resumeWithException(exception)
+            }
+        }
     )
-    val rotationDegrees = when (orientation) {
-        ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-        ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-        ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-        else -> 0f
-    }
+}
 
-    val rawBitmap = BitmapFactory.decodeFile(tempFile.absolutePath)
-        ?: throw IllegalStateException("No se pudo decodificar la captura")
-
-    val orientedBitmap = if (rotationDegrees != 0f) {
-        val matrix = Matrix().apply { postRotate(rotationDegrees) }
-        Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true).also {
-            if (it != rawBitmap) rawBitmap.recycle()
-        }
-    } else {
-        rawBitmap
-    }
-
-    val cropped = if (digitalScale > 1.01f) {
-        val cropW = (orientedBitmap.width / digitalScale).roundToInt().coerceAtLeast(1)
-        val cropH = (orientedBitmap.height / digitalScale).roundToInt().coerceAtLeast(1)
-        val left = ((orientedBitmap.width - cropW) / 2).coerceAtLeast(0)
-        val top = ((orientedBitmap.height - cropH) / 2).coerceAtLeast(0)
-        Bitmap.createBitmap(orientedBitmap, left, top, cropW, cropH).also {
-            if (it != orientedBitmap) orientedBitmap.recycle()
-        }
-    } else {
-        orientedBitmap
-    }
-
-    val finalBitmap = if (applyPostProcess) {
-        enhanceMoonDetail(cropped).also {
-            if (it != cropped) cropped.recycle()
-        }
-    } else {
-        cropped
-    }
-
+private fun saveBitmapToMediaStore(context: Context, bitmap: Bitmap, name: String): Uri? {
     val values = createMediaStoreValues(name)
     val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
         ?: throw IllegalStateException("No se pudo crear el archivo en la galería")
-
     context.contentResolver.openOutputStream(uri)?.use { out ->
-        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
     }
-    finalBitmap.recycle()
     return uri
-}
-
-/**
- * Pure algorithmic post-processing (no AI):
- * Applies a subtle contrast curve + 3x3 Unsharp Mask to bring out lunar craters.
- */
-private fun enhanceMoonDetail(src: Bitmap): Bitmap {
-    val w = src.width
-    val h = src.height
-    if (w < 3 || h < 3) return src
-
-    val pixels = IntArray(w * h)
-    src.getPixels(pixels, 0, w, 0, 0, w, h)
-    val out = IntArray(w * h)
-
-    val sharpenAmount = 0.65f
-    val contrast = 1.15f
-
-    for (y in 0 until h) {
-        for (x in 0 until w) {
-            val idx = y * w + x
-            val c = pixels[idx]
-            val a = c ushr 24 and 0xFF
-            var r = (c ushr 16 and 0xFF).toFloat()
-            var g = (c ushr 8 and 0xFF).toFloat()
-            var b = (c and 0xFF).toFloat()
-
-            if (x in 1 until (w - 1) && y in 1 until (h - 1)) {
-                val top = pixels[(y - 1) * w + x]
-                val bot = pixels[(y + 1) * w + x]
-                val lft = pixels[y * w + (x - 1)]
-                val rgt = pixels[y * w + (x + 1)]
-
-                val avgR = ((top ushr 16 and 0xFF) + (bot ushr 16 and 0xFF) + (lft ushr 16 and 0xFF) + (rgt ushr 16 and 0xFF)) * 0.25f
-                val avgG = ((top ushr 8 and 0xFF) + (bot ushr 8 and 0xFF) + (lft ushr 8 and 0xFF) + (rgt ushr 8 and 0xFF)) * 0.25f
-                val avgB = ((top and 0xFF) + (bot and 0xFF) + (lft and 0xFF) + (rgt and 0xFF)) * 0.25f
-
-                r += (r - avgR) * sharpenAmount
-                g += (g - avgG) * sharpenAmount
-                b += (b - avgB) * sharpenAmount
-            }
-
-            // Subtle contrast around midtones while preserving dark sky
-            r = (((r / 255f) - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f).pow(1.0f) * 255f
-            g = (((g / 255f) - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f).pow(1.0f) * 255f
-            b = (((b / 255f) - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f).pow(1.0f) * 255f
-
-            val ri = r.roundToInt().coerceIn(0, 255)
-            val gi = g.roundToInt().coerceIn(0, 255)
-            val bi = b.roundToInt().coerceIn(0, 255)
-            out[idx] = (a shl 24) or (ri shl 16) or (gi shl 8) or bi
-        }
-    }
-
-    return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
 }
 
 private fun createMediaStoreValues(name: String): ContentValues {
     return ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_MOON_$name")
+        put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_PIX_$name")
         put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ModoLuna")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraPix")
         }
     }
 }

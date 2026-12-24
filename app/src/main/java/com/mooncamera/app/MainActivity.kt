@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,27 +39,49 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.mooncamera.app.camera.CameraScreen
 import com.mooncamera.app.ui.theme.MoonCameraTheme
+import kotlinx.coroutines.flow.MutableSharedFlow
 
 class MainActivity : ComponentActivity() {
+
+    private val volumeShutterFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         setContent {
-            MoonCameraTheme {
+            var nightVision by remember { mutableStateOf(false) }
+
+            MoonCameraTheme(nightVision = nightVision) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    CameraPermissionGate()
+                    CameraPermissionGate(
+                        nightVision = nightVision,
+                        onToggleNightVision = { nightVision = !nightVision },
+                        volumeShutterFlow = volumeShutterFlow
+                    )
                 }
             }
         }
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            volumeShutterFlow.tryEmit(Unit)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
 }
 
 @Composable
-private fun CameraPermissionGate() {
+private fun CameraPermissionGate(
+    nightVision: Boolean,
+    onToggleNightVision: () -> Unit,
+    volumeShutterFlow: MutableSharedFlow<Unit>
+) {
     val context = LocalContext.current
 
     val requiredPermissions = remember {
@@ -93,7 +116,11 @@ private fun CameraPermissionGate() {
     }
 
     if (hasPermissions) {
-        CameraScreen()
+        CameraScreen(
+            nightVision = nightVision,
+            onToggleNightVision = onToggleNightVision,
+            volumeShutterFlow = volumeShutterFlow
+        )
     } else {
         Column(
             modifier = Modifier
@@ -118,7 +145,7 @@ private fun CameraPermissionGate() {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Modo Luna necesita acceso a la cámara para mostrar la vista previa, aplicar el zoom máximo y capturar tus fotos.",
+                text = "Camera Pix necesita acceso a la cámara para mostrar la vista previa, aplicar el zoom máximo y capturar tus fotos.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f),
                 textAlign = TextAlign.Center

@@ -15,10 +15,23 @@ private val MoonColorScheme = darkColorScheme(
     onSurface = Color.White
 )
 
+private val NightVisionColorScheme = darkColorScheme(
+    primary = Color(0xFFE53935),      // Deep astro red to preserve night vision
+    onPrimary = Color(0xFF000000),
+    secondary = Color(0xFFFF8A80),
+    background = Color(0xFF000000),
+    surface = Color(0xFF140505),
+    onBackground = Color(0xFFFFCDD2),
+    onSurface = Color(0xFFFFCDD2)
+)
+
 @Composable
-fun MoonCameraTheme(content: @Composable () -> Unit) {
+fun MoonCameraTheme(
+    nightVision: Boolean = false,
+    content: @Composable () -> Unit
+) {
     MaterialTheme(
-        colorScheme = MoonColorScheme,
+        colorScheme = if (nightVision) NightVisionColorScheme else MoonColorScheme,
         content = content
     )
 }
