@@ -88,10 +88,14 @@ private fun CameraPermissionGate(
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             arrayOf(
                 Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO,
                 Manifest.permission.WRITE_EXTERNAL_STORAGE
             )
         } else {
-            arrayOf(Manifest.permission.CAMERA)
+            arrayOf(
+                Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO
+            )
         }
     }
 

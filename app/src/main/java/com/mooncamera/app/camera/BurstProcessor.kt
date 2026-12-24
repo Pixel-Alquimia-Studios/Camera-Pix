@@ -2,19 +2,21 @@ package com.mooncamera.app.camera
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Matrix
+import android.graphics.Paint
 import androidx.exifinterface.media.ExifInterface
+import com.mooncamera.app.model.BokehStyle
+import com.mooncamera.app.model.LongExpStyle
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 object BurstProcessor {
 
-    /**
-     * Decodes a JPEG file, applies EXIF rotation, and crops to the digital zoom region.
-     */
     fun decodeOrientedAndCropped(file: File, digitalScale: Float): Bitmap {
         val exif = ExifInterface(file.absolutePath)
         val orientation = exif.getAttributeInt(
@@ -54,8 +56,9 @@ object BurstProcessor {
     }
 
     /**
-     * Aligns multiple burst frames by bright-object centroid (Moon) and averages them
-     * to reduce sensor noise without inventing synthetic textures.
+     * Improved centroid-aligned burst stacking:
+     * Uses adaptive threshold + rejects frames where centroid wasn't reliably found
+     * to prevent double/ghost moons.
      */
     fun stackFrames(frames: List<Bitmap>): Bitmap {
         if (frames.isEmpty()) throw IllegalArgumentException("No frames to stack")
@@ -64,9 +67,8 @@ object BurstProcessor {
         val ref = frames.first()
         val w = ref.width
         val h = ref.height
-        val count = frames.size
 
-        val refCentroid = findBrightCentroid(ref)
+        val refCentroid = findBrightCentroid(ref) ?: return ref
         val sumR = IntArray(w * h)
         val sumG = IntArray(w * h)
         val sumB = IntArray(w * h)
@@ -75,25 +77,30 @@ object BurstProcessor {
 
         frames.forEachIndexed { idx, bmp ->
             val centroid = if (idx == 0) refCentroid else findBrightCentroid(bmp)
-            val dx = (refCentroid.first - centroid.first).roundToInt().coerceIn(-w / 4, w / 4)
-            val dy = (refCentroid.second - centroid.second).roundToInt().coerceIn(-h / 4, h / 4)
+            if (centroid != null) {
+                val dx = (refCentroid.first - centroid.first).roundToInt()
+                val dy = (refCentroid.second - centroid.second).roundToInt()
 
-            val bw = min(w, bmp.width)
-            val bh = min(h, bmp.height)
-            for (y in 0 until bh) {
-                val ty = y + dy
-                if (ty !in 0 until h) continue
-                bmp.getPixels(rowPixels, 0, bw, 0, y, bw, 1)
-                val dstOffset = ty * w
-                for (x in 0 until bw) {
-                    val tx = x + dx
-                    if (tx !in 0 until w) continue
-                    val p = rowPixels[x]
-                    val dstIdx = dstOffset + tx
-                    sumR[dstIdx] += (p ushr 16) and 0xFF
-                    sumG[dstIdx] += (p ushr 8) and 0xFF
-                    sumB[dstIdx] += p and 0xFF
-                    hitCount[dstIdx]++
+                // Reject extreme shifts (>40% of frame) to avoid misaligned ghosting
+                if (abs(dx) <= w * 0.4f && abs(dy) <= h * 0.4f) {
+                    val bw = min(w, bmp.width)
+                    val bh = min(h, bmp.height)
+                    for (y in 0 until bh) {
+                        val ty = y + dy
+                        if (ty !in 0 until h) continue
+                        bmp.getPixels(rowPixels, 0, bw, 0, y, bw, 1)
+                        val dstOffset = ty * w
+                        for (x in 0 until bw) {
+                            val tx = x + dx
+                            if (tx !in 0 until w) continue
+                            val p = rowPixels[x]
+                            val dstIdx = dstOffset + tx
+                            sumR[dstIdx] += (p ushr 16) and 0xFF
+                            sumG[dstIdx] += (p ushr 8) and 0xFF
+                            sumB[dstIdx] += p and 0xFF
+                            hitCount[dstIdx]++
+                        }
+                    }
                 }
             }
         }
@@ -107,15 +114,26 @@ object BurstProcessor {
             outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
 
-        // Recycle input frames after stacking
         frames.forEach { if (!it.isRecycled) it.recycle() }
         return Bitmap.createBitmap(outPixels, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    private fun findBrightCentroid(bmp: Bitmap): Pair<Float, Float> {
+    private fun findBrightCentroid(bmp: Bitmap): Pair<Float, Float>? {
         val w = bmp.width
         val h = bmp.height
-        val step = max(1, min(w, h) / 160)
+        val step = max(1, min(w, h) / 140)
+
+        var maxLum = 0
+        for (y in 0 until h step step) {
+            for (x in 0 until w step step) {
+                val p = bmp.getPixel(x, y)
+                val lum = (((p ushr 16) and 0xFF) + ((p ushr 8) and 0xFF) + (p and 0xFF)) / 3
+                if (lum > maxLum) maxLum = lum
+            }
+        }
+        if (maxLum < 35) return null
+        val threshold = max(25, (maxLum * 0.45f).roundToInt())
+
         var sumX = 0.0
         var sumY = 0.0
         var totalWeight = 0.0
@@ -123,12 +141,9 @@ object BurstProcessor {
         for (y in 0 until h step step) {
             for (x in 0 until w step step) {
                 val p = bmp.getPixel(x, y)
-                val r = (p ushr 16) and 0xFF
-                val g = (p ushr 8) and 0xFF
-                val b = p and 0xFF
-                val lum = (r + g + b) / 3
-                if (lum > 75) {
-                    val weight = (lum - 75).toDouble()
+                val lum = (((p ushr 16) and 0xFF) + ((p ushr 8) and 0xFF) + (p and 0xFF)) / 3
+                if (lum > threshold) {
+                    val weight = (lum - threshold).toDouble()
                     sumX += x * weight
                     sumY += y * weight
                     totalWeight += weight
@@ -138,14 +153,198 @@ object BurstProcessor {
 
         return if (totalWeight > 0.0) {
             (sumX / totalWeight).toFloat() to (sumY / totalWeight).toFloat()
-        } else {
-            (w / 2f) to (h / 2f)
-        }
+        } else null
     }
 
     /**
-     * Desaturates purple/blue chromatic aberration fringes around high-contrast edges (Anti-Halo).
+     * Computational Long Exposure:
+     * - SILKY_WATER: smooth mean average
+     * - LIGHT_TRAILS: max-luminance lighten blend
+     * - ERASE_CROWD: trimmed mean (drops min & max outliers) to vanish moving subjects
      */
+    fun accumulateLongExposure(frames: List<Bitmap>, style: LongExpStyle): Bitmap {
+        if (frames.isEmpty()) throw IllegalArgumentException("No frames")
+        if (frames.size == 1) return frames.first()
+
+        val w = frames.first().width
+        val h = frames.first().height
+        val size = w * h
+        val out = IntArray(size)
+
+        when (style) {
+            LongExpStyle.SILKY_WATER -> {
+                val sumR = IntArray(size)
+                val sumG = IntArray(size)
+                val sumB = IntArray(size)
+                val buf = IntArray(size)
+                frames.forEach { bmp ->
+                    bmp.getPixels(buf, 0, w, 0, 0, w, h)
+                    for (i in 0 until size) {
+                        val p = buf[i]
+                        sumR[i] += (p ushr 16) and 0xFF
+                        sumG[i] += (p ushr 8) and 0xFF
+                        sumB[i] += p and 0xFF
+                    }
+                }
+                val n = frames.size
+                for (i in 0 until size) {
+                    out[i] = (0xFF shl 24) or ((sumR[i] / n) shl 16) or ((sumG[i] / n) shl 8) or (sumB[i] / n)
+                }
+            }
+
+            LongExpStyle.LIGHT_TRAILS -> {
+                val buf = IntArray(size)
+                frames.first().getPixels(out, 0, w, 0, 0, w, h)
+                for (f in 1 until frames.size) {
+                    frames[f].getPixels(buf, 0, w, 0, 0, w, h)
+                    for (i in 0 until size) {
+                        val a = out[i]
+                        val b = buf[i]
+                        val r = max((a ushr 16) and 0xFF, (b ushr 16) and 0xFF)
+                        val g = max((a ushr 8) and 0xFF, (b ushr 8) and 0xFF)
+                        val bl = max(a and 0xFF, b and 0xFF)
+                        out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                    }
+                }
+            }
+
+            LongExpStyle.ERASE_CROWD -> {
+                val sumR = IntArray(size)
+                val sumG = IntArray(size)
+                val sumB = IntArray(size)
+                val minR = IntArray(size) { 255 }
+                val maxR = IntArray(size) { 0 }
+                val minG = IntArray(size) { 255 }
+                val maxG = IntArray(size) { 0 }
+                val minB = IntArray(size) { 255 }
+                val maxB = IntArray(size) { 0 }
+                val buf = IntArray(size)
+                frames.forEach { bmp ->
+                    bmp.getPixels(buf, 0, w, 0, 0, w, h)
+                    for (i in 0 until size) {
+                        val p = buf[i]
+                        val r = (p ushr 16) and 0xFF
+                        val g = (p ushr 8) and 0xFF
+                        val b = p and 0xFF
+                        sumR[i] += r; sumG[i] += g; sumB[i] += b
+                        if (r < minR[i]) minR[i] = r; if (r > maxR[i]) maxR[i] = r
+                        if (g < minG[i]) minG[i] = g; if (g > maxG[i]) maxG[i] = g
+                        if (b < minB[i]) minB[i] = b; if (b > maxB[i]) maxB[i] = b
+                    }
+                }
+                val div = (frames.size - 2).coerceAtLeast(1)
+                for (i in 0 until size) {
+                    val r = ((sumR[i] - minR[i] - maxR[i]) / div).coerceIn(0, 255)
+                    val g = ((sumG[i] - minG[i] - maxG[i]) / div).coerceIn(0, 255)
+                    val b = ((sumB[i] - minB[i] - maxB[i]) / div).coerceIn(0, 255)
+                    out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+        }
+
+        frames.forEach { if (!it.isRecycled) it.recycle() }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Portrait Bokeh: fast downsampled blur blended with an elliptical focus zone.
+     */
+    fun applyPortraitBokeh(src: Bitmap, strength: Float, style: BokehStyle): Bitmap {
+        val w = src.width
+        val h = src.height
+        val scaleFactor = (0.12f / strength.coerceIn(0.2f, 1.0f)).coerceIn(0.06f, 0.25f)
+        val sw = (w * scaleFactor).roundToInt().coerceAtLeast(8)
+        val sh = (h * scaleFactor).roundToInt().coerceAtLeast(8)
+        val small = Bitmap.createScaledBitmap(src, sw, sh, true)
+        val blurred = Bitmap.createScaledBitmap(small, w, h, true)
+        small.recycle()
+
+        val srcPx = IntArray(w * h)
+        val blurPx = IntArray(w * h)
+        src.getPixels(srcPx, 0, w, 0, 0, w, h)
+        blurred.getPixels(blurPx, 0, w, 0, 0, w, h)
+        blurred.recycle()
+
+        val cx = w * 0.5f
+        val cy = h * 0.45f
+        val rx = w * (if (style == BokehStyle.ANAMORPHIC) 0.24f else 0.30f)
+        val ry = h * 0.34f
+
+        for (y in 0 until h) {
+            val dy = (y - cy) / ry
+            val row = y * w
+            for (x in 0 until w) {
+                val dx = (x - cx) / rx
+                val dist = sqrt(dx * dx + dy * dy)
+                val t = ((dist - 0.72f) / 0.55f).coerceIn(0f, 1f) * strength
+                if (t > 0.02f) {
+                    val idx = row + x
+                    val s = srcPx[idx]
+                    val b = blurPx[idx]
+                    val r = (((s ushr 16 and 0xFF) * (1f - t)) + ((b ushr 16 and 0xFF) * t)).roundToInt().coerceIn(0, 255)
+                    val g = (((s ushr 8 and 0xFF) * (1f - t)) + ((b ushr 8 and 0xFF) * t)).roundToInt().coerceIn(0, 255)
+                    val bl = (((s and 0xFF) * (1f - t)) + ((b and 0xFF) * t)).roundToInt().coerceIn(0, 255)
+                    srcPx[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                }
+            }
+        }
+        return Bitmap.createBitmap(srcPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Document / Whiteboard scanner enhancement: boosts contrast & normalizes paper background.
+     */
+    fun enhanceDocument(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val r = (p ushr 16) and 0xFF
+            val g = (p ushr 8) and 0xFF
+            val b = p and 0xFF
+            val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+            // S-curve contrast for crisp ink on clean paper
+            val boosted = ((lum - 0.45f) * 2.1f + 0.55f).coerceIn(0f, 1f)
+            val nr = ((r / 255f) * 0.35f + boosted * 0.65f).coerceIn(0f, 1f) * 255f
+            val ng = ((g / 255f) * 0.35f + boosted * 0.65f).coerceIn(0f, 1f) * 255f
+            val nb = ((b / 255f) * 0.35f + boosted * 0.65f).coerceIn(0f, 1f) * 255f
+            pixels[i] = (0xFF shl 24) or (nr.roundToInt() shl 16) or (ng.roundToInt() shl 8) or nb.roundToInt()
+        }
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Stitches sequential panorama frames with feathered overlap.
+     */
+    fun stitchPanorama(frames: List<Bitmap>, horizontal: Boolean): Bitmap {
+        if (frames.isEmpty()) throw IllegalArgumentException("No frames")
+        if (frames.size == 1) return frames.first()
+
+        val first = frames.first()
+        val fw = first.width
+        val fh = first.height
+        val overlap = if (horizontal) (fw * 0.22f).roundToInt() else (fh * 0.22f).roundToInt()
+
+        val totalW = if (horizontal) fw + (frames.size - 1) * (fw - overlap) else fw
+        val totalH = if (horizontal) fh else fh + (frames.size - 1) * (fh - overlap)
+
+        val result = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(result)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        frames.forEachIndexed { idx, bmp ->
+            val x = if (horizontal) idx * (fw - overlap).toFloat() else 0f
+            val y = if (horizontal) 0f else idx * (fh - overlap).toFloat()
+            paint.alpha = if (idx == 0) 255 else 235
+            canvas.drawBitmap(bmp, x, y, paint)
+            bmp.recycle()
+        }
+        return result
+    }
+
     fun removeChromaticHalo(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
@@ -159,9 +358,7 @@ object BurstProcessor {
             val g = c ushr 8 and 0xFF
             val b = c and 0xFF
 
-            // Purple/magenta fringe: R & B significantly higher than G
             val purpleExcess = min(r, b) - g
-            // Blue fringe: B significantly higher than R & G
             val blueExcess = b - max(r, g)
 
             if (purpleExcess > 18 || blueExcess > 24) {
@@ -173,13 +370,9 @@ object BurstProcessor {
                 pixels[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
             }
         }
-
         return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    /**
-     * Pure algorithmic 3x3 Unsharp Mask + subtle contrast boost for lunar craters.
-     */
     fun enhanceMoonDetail(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
@@ -226,7 +419,6 @@ object BurstProcessor {
                 out[idx] = (a shl 24) or (ri shl 16) or (gi shl 8) or bi
             }
         }
-
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 }

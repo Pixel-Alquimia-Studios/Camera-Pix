@@ -8,7 +8,12 @@ import org.json.JSONObject
 enum class CameraMode(val label: String) {
     PHOTO("Foto"),
     PRO("Pro"),
-    MOON("Luna")
+    MOON("Luna"),
+    VIDEO("Video"),
+    PORTRAIT("Retrato"),
+    PANORAMA("Pano"),
+    LONG_EXP("Larga Exp"),
+    SCANNER("Escáner")
 }
 
 enum class GridType(val label: String) {
@@ -21,6 +26,23 @@ enum class TimerOption(val seconds: Int, val label: String) {
     OFF(0, "0s"),
     TWO(2, "2s"),
     FIVE(5, "5s")
+}
+
+enum class LongExpStyle(val label: String) {
+    SILKY_WATER("Agua Sedosa"),
+    LIGHT_TRAILS("Estelas Luz"),
+    ERASE_CROWD("Borrar Gente")
+}
+
+enum class BokehStyle(val label: String) {
+    CIRCULAR("Circular"),
+    ANAMORPHIC("Anamórfico")
+}
+
+enum class VideoFps(val fps: Int, val label: String) {
+    FPS_24(24, "24fps"),
+    FPS_30(30, "30fps"),
+    FPS_60(60, "60fps")
 }
 
 data class CameraPreset(
