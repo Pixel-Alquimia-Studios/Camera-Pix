@@ -24,9 +24,13 @@ Puedes descargar el APK compilado directamente desde la sección de [Releases en
 
 | Versión | Estado | Descarga | Notas |
 | :--- | :--- | :--- | :--- |
-| **v3.1.0** | Última | [Camera-Pix-3.1.0.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/download/v3.1.0/Camera-Pix-3.1.0.apk) | APK versionado, Gradle 9.5.0, fixes de memoria en `BurstProcessor`, `ExecutorService` y balance de blancos (`kelvinToRggb`). |
-| **v3.0.1** | Anterior | [Ver release v3.0.1](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v3.0.1) | Versión previa a los ajustes de build y estabilidad. |
-| **v1.0.0** | Inicial | [Ver release v1.0.0](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v1.0.0) | Primera versión pública. |
+| **v3.1.0** | Última | [Camera-Pix-3.1.0.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v3.1.0) | APK versionado, Gradle 9.5.0, fixes de memoria en `BurstProcessor`, `ExecutorService` y balance de blancos (`kelvinToRggb`). |
+| **v3.0.1** | Anterior | [Camera-Pix-3.0.1.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v3.0.1) | Versión 3.0.1 de Camera Pix. |
+| **v3.0.0** | Anterior | [Camera-Pix-3.0.0.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v3.0.0) | Versión 3.0.0 de Camera Pix. |
+| **v2.0.0** | Anterior | [Camera-Pix-2.0.0.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v2.0.0) | Versión 2.0.0 de Camera Pix. |
+| **v1.3.0** | Anterior | [Camera-Pix-1.3.0.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v1.3.0) | Versión 1.3.0 de Camera Pix. |
+| **v1.2.0** | Anterior | [Camera-Pix-1.2.0.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v1.2.0) | Versión 1.2.0 de Camera Pix. |
+| **v1.0.0** | Inicial | [Camera-Pix-1.0.0.apk](https://github.com/Pixel-Alquimia-Studios/Camera-Pix/releases/tag/v1.0.0) | Primera versión pública. |
 
 > **Nota:** Para instalar el APK, habilita *"Instalar aplicaciones de fuentes desconocidas"* en los ajustes de Android.
 
