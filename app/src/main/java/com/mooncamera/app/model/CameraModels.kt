@@ -141,8 +141,8 @@ fun kelvinToRggb(kelvin: Int): RggbChannelVector {
         (138.51773f * kotlin.math.ln((temp - 10f).toDouble()) - 305.0448).toFloat().coerceIn(0f, 255f)
     }
 
-    // Invert RGB response for white-balance gains normalized around green
+    // Normalize white-balance gains relative to green (1.0f) so ~6500K-6600K is neutral (1, 1, 1, 1)
     val rGain = (green / red.coerceAtLeast(1f)).coerceIn(0.5f, 4.0f)
     val bGain = (green / blue.coerceAtLeast(1f)).coerceIn(0.5f, 4.0f)
-    return RggbChannelVector(rGain * 1.4f, 1.0f, 1.0f, bGain * 1.4f)
+    return RggbChannelVector(rGain, 1.0f, 1.0f, bGain)
 }

@@ -11,8 +11,8 @@ android {
         applicationId = "com.mooncamera.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "3.0.1"
+        versionCode = 7
+        versionName = "3.1.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -49,6 +49,14 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+    applicationVariants.all {
+        val variant = this
+        outputs.all {
+            val output = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            output.outputFileName = "Camera-Pix-${variant.versionName}.apk"
         }
     }
 }

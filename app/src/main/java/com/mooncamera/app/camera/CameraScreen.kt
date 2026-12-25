@@ -152,6 +152,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -194,6 +195,14 @@ fun CameraScreen(
     val coroutineScope = rememberCoroutineScope()
     val motionState = rememberDeviceMotionState()
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val captureExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            analysisExecutor.shutdown()
+            captureExecutor.shutdown()
+        }
+    }
 
     var camera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
@@ -654,7 +663,7 @@ fun CameraScreen(
                         delay(80)
                         showShutterFlash = false
                         val temp = File(context.cacheDir, "pano_${stamp}_${panoFrames.size}.jpg")
-                        captureToFile(capture, temp)
+                        captureToFile(capture, temp, captureExecutor)
                         val bmp = withContext(Dispatchers.IO) {
                             BurstProcessor.decodeOrientedAndCropped(temp, 1f).also { temp.delete() }
                         }
@@ -674,7 +683,7 @@ fun CameraScreen(
                                 showShutterFlash = false
                             }
                             val temp = File(context.cacheDir, "lexp_${stamp}_$i.jpg")
-                            captureToFile(capture, temp)
+                            captureToFile(capture, temp, captureExecutor)
                             files.add(temp)
                         }
                         captureStatusText = "Fusionando fotogramas..."
@@ -695,7 +704,7 @@ fun CameraScreen(
                         showShutterFlash = false
                         captureStatusText = "Aplicando Bokeh..."
                         val temp = File(context.cacheDir, "port_$stamp.jpg")
-                        captureToFile(capture, temp)
+                        captureToFile(capture, temp, captureExecutor)
                         val uri = withContext(Dispatchers.IO) {
                             val src = BurstProcessor.decodeOrientedAndCropped(temp, digitalScale).also { temp.delete() }
                             val out = BurstProcessor.applyPortraitBokeh(src, bokehStrength, bokehStyle)
@@ -714,7 +723,7 @@ fun CameraScreen(
                         showShutterFlash = false
                         captureStatusText = "Mejorando documento..."
                         val temp = File(context.cacheDir, "scan_$stamp.jpg")
-                        captureToFile(capture, temp)
+                        captureToFile(capture, temp, captureExecutor)
                         val savedUri = withContext(Dispatchers.IO) {
                             val src = BurstProcessor.decodeOrientedAndCropped(temp, 1f).also { temp.delete() }
                             val doc = BurstProcessor.enhanceDocument(src)
@@ -769,7 +778,7 @@ fun CameraScreen(
                                     showShutterFlash = false
                                 }
                                 val temp = File(context.cacheDir, "pix_${stamp}_$i.jpg")
-                                captureToFile(capture, temp)
+                                captureToFile(capture, temp, captureExecutor)
                                 tempFiles.add(temp)
                             }
                             captureStatusText = if (frameCount > 1) "Alineando cráteres..." else "Guardando..."
@@ -1786,12 +1795,13 @@ private suspend fun captureSingleToMediaStore(
 
 private suspend fun captureToFile(
     imageCapture: ImageCapture,
-    file: File
+    file: File,
+    executor: ExecutorService
 ) = suspendCancellableCoroutine<Unit> { cont ->
     val options = ImageCapture.OutputFileOptions.Builder(file).build()
     imageCapture.takePicture(
         options,
-        Executors.newSingleThreadExecutor(),
+        executor,
         object : ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                 cont.resume(Unit)

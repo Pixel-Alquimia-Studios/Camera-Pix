@@ -68,54 +68,83 @@ object BurstProcessor {
         val w = ref.width
         val h = ref.height
 
-        val refCentroid = findBrightCentroid(ref) ?: return ref
-        val sumR = IntArray(w * h)
-        val sumG = IntArray(w * h)
-        val sumB = IntArray(w * h)
-        val hitCount = IntArray(w * h)
-        val rowPixels = IntArray(w)
+        val refCentroid = findBrightCentroid(ref)
+        if (refCentroid == null) {
+            for (i in 1 until frames.size) {
+                if (!frames[i].isRecycled) frames[i].recycle()
+            }
+            return ref
+        }
 
+        // Precompute valid frame alignments once
+        val alignedFrames = ArrayList<Triple<Bitmap, Int, Int>>(frames.size)
         frames.forEachIndexed { idx, bmp ->
             val centroid = if (idx == 0) refCentroid else findBrightCentroid(bmp)
             if (centroid != null) {
                 val dx = (refCentroid.first - centroid.first).roundToInt()
                 val dy = (refCentroid.second - centroid.second).roundToInt()
-
                 // Reject extreme shifts (>40% of frame) to avoid misaligned ghosting
                 if (abs(dx) <= w * 0.4f && abs(dy) <= h * 0.4f) {
-                    val bw = min(w, bmp.width)
-                    val bh = min(h, bmp.height)
-                    for (y in 0 until bh) {
-                        val ty = y + dy
-                        if (ty !in 0 until h) continue
-                        bmp.getPixels(rowPixels, 0, bw, 0, y, bw, 1)
-                        val dstOffset = ty * w
-                        for (x in 0 until bw) {
-                            val tx = x + dx
-                            if (tx !in 0 until w) continue
-                            val p = rowPixels[x]
-                            val dstIdx = dstOffset + tx
-                            sumR[dstIdx] += (p ushr 16) and 0xFF
-                            sumG[dstIdx] += (p ushr 8) and 0xFF
-                            sumB[dstIdx] += p and 0xFF
-                            hitCount[dstIdx]++
-                        }
-                    }
+                    alignedFrames.add(Triple(bmp, dx, dy))
                 }
             }
         }
 
-        val outPixels = IntArray(w * h)
-        for (i in outPixels.indices) {
-            val hits = hitCount[i].coerceAtLeast(1)
-            val r = (sumR[i] / hits).coerceIn(0, 255)
-            val g = (sumG[i] / hits).coerceIn(0, 255)
-            val b = (sumB[i] / hits).coerceIn(0, 255)
-            outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        val stripRows = 64
+        val stripCap = w * stripRows
+        val sumR = IntArray(stripCap)
+        val sumG = IntArray(stripCap)
+        val sumB = IntArray(stripCap)
+        val hitCount = IntArray(stripCap)
+        val rowPixels = IntArray(w)
+        val outStrip = IntArray(stripCap)
+
+        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+
+        var y0 = 0
+        while (y0 < h) {
+            val stripH = min(stripRows, h - y0)
+            val stripSize = stripH * w
+            java.util.Arrays.fill(sumR, 0, stripSize, 0)
+            java.util.Arrays.fill(sumG, 0, stripSize, 0)
+            java.util.Arrays.fill(sumB, 0, stripSize, 0)
+            java.util.Arrays.fill(hitCount, 0, stripSize, 0)
+
+            for ((bmp, dx, dy) in alignedFrames) {
+                val bw = min(w, bmp.width)
+                val bh = min(h, bmp.height)
+                for (localY in 0 until stripH) {
+                    val ty = y0 + localY
+                    val sy = ty - dy
+                    if (sy !in 0 until bh) continue
+                    bmp.getPixels(rowPixels, 0, bw, 0, sy, bw, 1)
+                    val dstOffset = localY * w
+                    for (sx in 0 until bw) {
+                        val tx = sx + dx
+                        if (tx !in 0 until w) continue
+                        val p = rowPixels[sx]
+                        val dstIdx = dstOffset + tx
+                        sumR[dstIdx] += (p ushr 16) and 0xFF
+                        sumG[dstIdx] += (p ushr 8) and 0xFF
+                        sumB[dstIdx] += p and 0xFF
+                        hitCount[dstIdx]++
+                    }
+                }
+            }
+
+            for (i in 0 until stripSize) {
+                val hits = hitCount[i].coerceAtLeast(1)
+                val r = (sumR[i] / hits).coerceIn(0, 255)
+                val g = (sumG[i] / hits).coerceIn(0, 255)
+                val b = (sumB[i] / hits).coerceIn(0, 255)
+                outStrip[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            result.setPixels(outStrip, 0, w, 0, y0, w, stripH)
+            y0 += stripH
         }
 
         frames.forEach { if (!it.isRecycled) it.recycle() }
-        return Bitmap.createBitmap(outPixels, w, h, Bitmap.Config.ARGB_8888)
+        return result
     }
 
     private fun findBrightCentroid(bmp: Bitmap): Pair<Float, Float>? {
@@ -168,82 +197,167 @@ object BurstProcessor {
 
         val w = frames.first().width
         val h = frames.first().height
-        val size = w * h
-        val out = IntArray(size)
+        val effectiveStyle = if (style == LongExpStyle.ERASE_CROWD && frames.size < 3) {
+            // Trimmed mean requires at least 3 frames; with 2 frames fall back to mean average
+            LongExpStyle.SILKY_WATER
+        } else {
+            style
+        }
 
-        when (style) {
+        val stripRows = 64
+        val stripCap = w * stripRows
+        val buf = IntArray(stripCap)
+        val outStrip = IntArray(stripCap)
+        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+
+        when (effectiveStyle) {
             LongExpStyle.SILKY_WATER -> {
-                val sumR = IntArray(size)
-                val sumG = IntArray(size)
-                val sumB = IntArray(size)
-                val buf = IntArray(size)
-                frames.forEach { bmp ->
-                    bmp.getPixels(buf, 0, w, 0, 0, w, h)
-                    for (i in 0 until size) {
-                        val p = buf[i]
-                        sumR[i] += (p ushr 16) and 0xFF
-                        sumG[i] += (p ushr 8) and 0xFF
-                        sumB[i] += p and 0xFF
+                val sumR = IntArray(stripCap)
+                val sumG = IntArray(stripCap)
+                val sumB = IntArray(stripCap)
+                val hitCount = IntArray(stripCap)
+                var y0 = 0
+                while (y0 < h) {
+                    val stripH = min(stripRows, h - y0)
+                    val stripSize = stripH * w
+                    java.util.Arrays.fill(sumR, 0, stripSize, 0)
+                    java.util.Arrays.fill(sumG, 0, stripSize, 0)
+                    java.util.Arrays.fill(sumB, 0, stripSize, 0)
+                    java.util.Arrays.fill(hitCount, 0, stripSize, 0)
+                    frames.forEach { bmp ->
+                        val bh = min(stripH, (bmp.height - y0).coerceAtLeast(0))
+                        val bw = min(w, bmp.width)
+                        if (bh > 0 && bw > 0) {
+                            bmp.getPixels(buf, 0, bw, 0, y0, bw, bh)
+                            for (ry in 0 until bh) {
+                                val srcOff = ry * bw
+                                val dstOff = ry * w
+                                for (rx in 0 until bw) {
+                                    val p = buf[srcOff + rx]
+                                    val d = dstOff + rx
+                                    sumR[d] += (p ushr 16) and 0xFF
+                                    sumG[d] += (p ushr 8) and 0xFF
+                                    sumB[d] += p and 0xFF
+                                    hitCount[d]++
+                                }
+                            }
+                        }
                     }
-                }
-                val n = frames.size
-                for (i in 0 until size) {
-                    out[i] = (0xFF shl 24) or ((sumR[i] / n) shl 16) or ((sumG[i] / n) shl 8) or (sumB[i] / n)
+                    for (i in 0 until stripSize) {
+                        val n = hitCount[i].coerceAtLeast(1)
+                        outStrip[i] = (0xFF shl 24) or ((sumR[i] / n) shl 16) or ((sumG[i] / n) shl 8) or (sumB[i] / n)
+                    }
+                    result.setPixels(outStrip, 0, w, 0, y0, w, stripH)
+                    y0 += stripH
                 }
             }
 
             LongExpStyle.LIGHT_TRAILS -> {
-                val buf = IntArray(size)
-                frames.first().getPixels(out, 0, w, 0, 0, w, h)
-                for (f in 1 until frames.size) {
-                    frames[f].getPixels(buf, 0, w, 0, 0, w, h)
-                    for (i in 0 until size) {
-                        val a = out[i]
-                        val b = buf[i]
-                        val r = max((a ushr 16) and 0xFF, (b ushr 16) and 0xFF)
-                        val g = max((a ushr 8) and 0xFF, (b ushr 8) and 0xFF)
-                        val bl = max(a and 0xFF, b and 0xFF)
-                        out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                var y0 = 0
+                while (y0 < h) {
+                    val stripH = min(stripRows, h - y0)
+                    val stripSize = stripH * w
+                    frames.first().getPixels(outStrip, 0, w, 0, y0, w, stripH)
+                    for (f in 1 until frames.size) {
+                        val bmp = frames[f]
+                        val bh = min(stripH, (bmp.height - y0).coerceAtLeast(0))
+                        val bw = min(w, bmp.width)
+                        if (bh > 0 && bw > 0) {
+                            bmp.getPixels(buf, 0, bw, 0, y0, bw, bh)
+                            for (ry in 0 until bh) {
+                                val srcOff = ry * bw
+                                val dstOff = ry * w
+                                for (rx in 0 until bw) {
+                                    val d = dstOff + rx
+                                    val a = outStrip[d]
+                                    val b = buf[srcOff + rx]
+                                    val r = max((a ushr 16) and 0xFF, (b ushr 16) and 0xFF)
+                                    val g = max((a ushr 8) and 0xFF, (b ushr 8) and 0xFF)
+                                    val bl = max(a and 0xFF, b and 0xFF)
+                                    outStrip[d] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                                }
+                            }
+                        }
                     }
+                    result.setPixels(outStrip, 0, w, 0, y0, w, stripH)
+                    y0 += stripH
                 }
             }
 
             LongExpStyle.ERASE_CROWD -> {
-                val sumR = IntArray(size)
-                val sumG = IntArray(size)
-                val sumB = IntArray(size)
-                val minR = IntArray(size) { 255 }
-                val maxR = IntArray(size) { 0 }
-                val minG = IntArray(size) { 255 }
-                val maxG = IntArray(size) { 0 }
-                val minB = IntArray(size) { 255 }
-                val maxB = IntArray(size) { 0 }
-                val buf = IntArray(size)
-                frames.forEach { bmp ->
-                    bmp.getPixels(buf, 0, w, 0, 0, w, h)
-                    for (i in 0 until size) {
-                        val p = buf[i]
-                        val r = (p ushr 16) and 0xFF
-                        val g = (p ushr 8) and 0xFF
-                        val b = p and 0xFF
-                        sumR[i] += r; sumG[i] += g; sumB[i] += b
-                        if (r < minR[i]) minR[i] = r; if (r > maxR[i]) maxR[i] = r
-                        if (g < minG[i]) minG[i] = g; if (g > maxG[i]) maxG[i] = g
-                        if (b < minB[i]) minB[i] = b; if (b > maxB[i]) maxB[i] = b
+                val sumR = IntArray(stripCap)
+                val sumG = IntArray(stripCap)
+                val sumB = IntArray(stripCap)
+                val minR = IntArray(stripCap)
+                val maxR = IntArray(stripCap)
+                val minG = IntArray(stripCap)
+                val maxG = IntArray(stripCap)
+                val minB = IntArray(stripCap)
+                val maxB = IntArray(stripCap)
+                val hitCount = IntArray(stripCap)
+                var y0 = 0
+                while (y0 < h) {
+                    val stripH = min(stripRows, h - y0)
+                    val stripSize = stripH * w
+                    java.util.Arrays.fill(sumR, 0, stripSize, 0)
+                    java.util.Arrays.fill(sumG, 0, stripSize, 0)
+                    java.util.Arrays.fill(sumB, 0, stripSize, 0)
+                    java.util.Arrays.fill(minR, 0, stripSize, 255)
+                    java.util.Arrays.fill(maxR, 0, stripSize, 0)
+                    java.util.Arrays.fill(minG, 0, stripSize, 255)
+                    java.util.Arrays.fill(maxG, 0, stripSize, 0)
+                    java.util.Arrays.fill(minB, 0, stripSize, 255)
+                    java.util.Arrays.fill(maxB, 0, stripSize, 0)
+                    java.util.Arrays.fill(hitCount, 0, stripSize, 0)
+
+                    frames.forEach { bmp ->
+                        val bh = min(stripH, (bmp.height - y0).coerceAtLeast(0))
+                        val bw = min(w, bmp.width)
+                        if (bh > 0 && bw > 0) {
+                            bmp.getPixels(buf, 0, bw, 0, y0, bw, bh)
+                            for (ry in 0 until bh) {
+                                val srcOff = ry * bw
+                                val dstOff = ry * w
+                                for (rx in 0 until bw) {
+                                    val p = buf[srcOff + rx]
+                                    val r = (p ushr 16) and 0xFF
+                                    val g = (p ushr 8) and 0xFF
+                                    val b = p and 0xFF
+                                    val d = dstOff + rx
+                                    sumR[d] += r; sumG[d] += g; sumB[d] += b
+                                    if (r < minR[d]) minR[d] = r; if (r > maxR[d]) maxR[d] = r
+                                    if (g < minG[d]) minG[d] = g; if (g > maxG[d]) maxG[d] = g
+                                    if (b < minB[d]) minB[d] = b; if (b > maxB[d]) maxB[d] = b
+                                    hitCount[d]++
+                                }
+                            }
+                        }
                     }
-                }
-                val div = (frames.size - 2).coerceAtLeast(1)
-                for (i in 0 until size) {
-                    val r = ((sumR[i] - minR[i] - maxR[i]) / div).coerceIn(0, 255)
-                    val g = ((sumG[i] - minG[i] - maxG[i]) / div).coerceIn(0, 255)
-                    val b = ((sumB[i] - minB[i] - maxB[i]) / div).coerceIn(0, 255)
-                    out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+                    for (i in 0 until stripSize) {
+                        val count = hitCount[i]
+                        if (count >= 3) {
+                            val div = count - 2
+                            val r = ((sumR[i] - minR[i] - maxR[i]) / div).coerceIn(0, 255)
+                            val g = ((sumG[i] - minG[i] - maxG[i]) / div).coerceIn(0, 255)
+                            val b = ((sumB[i] - minB[i] - maxB[i]) / div).coerceIn(0, 255)
+                            outStrip[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        } else {
+                            val div = count.coerceAtLeast(1)
+                            val r = (sumR[i] / div).coerceIn(0, 255)
+                            val g = (sumG[i] / div).coerceIn(0, 255)
+                            val b = (sumB[i] / div).coerceIn(0, 255)
+                            outStrip[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    }
+                    result.setPixels(outStrip, 0, w, 0, y0, w, stripH)
+                    y0 += stripH
                 }
             }
         }
 
         frames.forEach { if (!it.isRecycled) it.recycle() }
-        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        return result
     }
 
     /**
