@@ -42,7 +42,10 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -51,6 +54,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -124,6 +129,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -143,6 +149,13 @@ import com.mooncamera.app.model.VideoFps
 import com.mooncamera.app.model.kelvinToRggb
 import com.mooncamera.app.ui.CameraInspectorDialog
 import com.mooncamera.app.ui.MiniEditorDialog
+import com.mooncamera.app.ui.components.FluentChip
+import com.mooncamera.app.ui.components.FluentGlassPanel
+import com.mooncamera.app.ui.components.ZoomDial
+import com.mooncamera.app.ui.components.formatZoomLabel
+import com.mooncamera.app.ui.components.performLightHaptic
+import com.mooncamera.app.ui.components.performTickHaptic
+import com.mooncamera.app.ui.theme.LocalFluentColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
@@ -160,9 +173,6 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
-
-private const val EFFECTIVE_MAX_ZOOM = 60f
 
 private data class BackLensOption(
     val cameraId: String,
@@ -238,17 +248,27 @@ fun CameraScreen(
     var backLenses by remember { mutableStateOf<List<BackLensOption>>(emptyList()) }
     var selectedCameraId by remember { mutableStateOf<String?>(null) }
 
-    // Zoom state
+    // Dynamic Zoom state read from CameraX ZoomState & Camera2 characteristics
     var minZoomRatio by remember { mutableFloatStateOf(1f) }
-    var hardwareMaxZoom by remember { mutableFloatStateOf(10f) }
+    var hardwareMaxZoom by remember { mutableFloatStateOf(1f) }
+    var camera2MaxDigitalZoom by remember { mutableFloatStateOf(1f) }
     var desiredZoom by remember { mutableFloatStateOf(1f) }
 
-    val effectiveMaxZoom = max(hardwareMaxZoom, EFFECTIVE_MAX_ZOOM)
+    val effectiveMaxZoom = remember(hardwareMaxZoom, camera2MaxDigitalZoom, currentMode, minZoomRatio) {
+        if (currentMode == CameraMode.VIDEO) {
+            hardwareMaxZoom.coerceAtLeast(minZoomRatio)
+        } else {
+            max(hardwareMaxZoom, camera2MaxDigitalZoom).coerceAtLeast(minZoomRatio)
+        }
+    }
     val digitalScale = if (desiredZoom > hardwareMaxZoom && hardwareMaxZoom > 0f && currentMode != CameraMode.VIDEO) {
         (desiredZoom / hardwareMaxZoom).coerceAtLeast(1f)
     } else {
         1f
     }
+
+    val view = LocalView.current
+    val fluent = LocalFluentColors.current
 
     // Camera2 manual capabilities
     var manualExposureSupported by remember { mutableStateOf(false) }
@@ -441,7 +461,7 @@ fun CameraScreen(
 
                 camera = boundCamera
 
-                readCamera2Capabilities(boundCamera) { aeManual, expRange, isoRange, minFocusDist ->
+                readCamera2Capabilities(boundCamera) { aeManual, expRange, isoRange, minFocusDist, maxDigitalZoom ->
                     manualExposureSupported = aeManual
                     if (expRange != null) {
                         minExposureTimeNs = expRange.lower
@@ -453,6 +473,13 @@ fun CameraScreen(
                         manualIso = manualIso.coerceIn(minIso, maxIso)
                     }
                     minFocusDistance = minFocusDist
+                    camera2MaxDigitalZoom = maxDigitalZoom.coerceAtLeast(1f)
+                    val maxAllowed = if (currentMode == CameraMode.VIDEO) {
+                        hardwareMaxZoom.coerceAtLeast(minZoomRatio)
+                    } else {
+                        max(hardwareMaxZoom, camera2MaxDigitalZoom).coerceAtLeast(minZoomRatio)
+                    }
+                    desiredZoom = desiredZoom.coerceIn(minZoomRatio, maxAllowed)
                 }
 
                 val exposureState = boundCamera.cameraInfo.exposureState
@@ -499,6 +526,14 @@ fun CameraScreen(
             val observer = Observer<androidx.camera.core.ZoomState> { state ->
                 minZoomRatio = state.minZoomRatio
                 hardwareMaxZoom = state.maxZoomRatio
+                val maxAllowed = if (currentMode == CameraMode.VIDEO) {
+                    state.maxZoomRatio.coerceAtLeast(state.minZoomRatio)
+                } else {
+                    max(state.maxZoomRatio, camera2MaxDigitalZoom).coerceAtLeast(state.minZoomRatio)
+                }
+                if (desiredZoom !in state.minZoomRatio..maxAllowed) {
+                    desiredZoom = desiredZoom.coerceIn(state.minZoomRatio, maxAllowed)
+                }
             }
             cam.cameraInfo.zoomState.observe(lifecycleOwner, observer)
             onDispose {
@@ -979,89 +1014,93 @@ fun CameraScreen(
         // Live Histogram (top-left below bar)
         if (showHistogram && currentMode != CameraMode.VIDEO) {
             val primary = MaterialTheme.colorScheme.primary
-            Canvas(
+            FluentGlassPanel(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(top = 92.dp, start = 14.dp)
-                    .size(width = 110.dp, height = 46.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(4.dp)
+                    .padding(top = 112.dp, start = 12.dp)
+                    .size(width = 114.dp, height = 50.dp),
+                shape = RoundedCornerShape(16.dp)
             ) {
-                val bins = telemetry.histogram
-                val barW = size.width / bins.size
-                bins.forEachIndexed { idx, v ->
-                    val bh = size.height * v.coerceIn(0f, 1f)
-                    drawRect(
-                        color = primary.copy(alpha = 0.85f),
-                        topLeft = Offset(idx * barW, size.height - bh),
-                        size = Size((barW - 1f).coerceAtLeast(1f), bh)
-                    )
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(6.dp)
+                ) {
+                    val bins = telemetry.histogram
+                    val barW = size.width / bins.size
+                    bins.forEachIndexed { idx, v ->
+                        val bh = size.height * v.coerceIn(0f, 1f)
+                        drawRect(
+                            color = primary.copy(alpha = 0.88f),
+                            topLeft = Offset(idx * barW, size.height - bh),
+                            size = Size((barW - 1f).coerceAtLeast(1f), bh)
+                        )
+                    }
                 }
             }
         }
 
         // PiP Radar de Encuadre when zoom >= 15x
         if (desiredZoom >= 15f && currentMode != CameraMode.VIDEO) {
-            Box(
+            FluentGlassPanel(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 92.dp, end = 14.dp)
-                    .size(width = 88.dp, height = 112.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black.copy(alpha = 0.72f))
-                    .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.85f), RoundedCornerShape(10.dp)),
-                contentAlignment = Alignment.Center
+                    .padding(top = 112.dp, end = 12.dp)
+                    .size(width = 90.dp, height = 114.dp),
+                shape = RoundedCornerShape(16.dp)
             ) {
-                telemetry.radarThumbnail?.let { radarBmp ->
-                    Image(
-                        bitmap = radarBmp.asImageBitmap(),
-                        contentDescription = "Radar en vivo",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-                val boxFraction = (1f / digitalScale).coerceIn(0.16f, 0.88f)
-                val primary = MaterialTheme.colorScheme.primary
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val rw = size.width * boxFraction
-                    val rh = size.height * boxFraction
-                    drawRect(
-                        color = primary,
-                        topLeft = Offset((size.width - rw) / 2f, (size.height - rh) / 2f),
-                        size = Size(rw, rh),
-                        style = Stroke(2.dp.toPx())
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(vertical = 2.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "RADAR ${desiredZoom.roundToInt()}x",
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    telemetry.radarThumbnail?.let { radarBmp ->
+                        Image(
+                            bitmap = radarBmp.asImageBitmap(),
+                            contentDescription = "Radar en vivo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    val boxFraction = (1f / digitalScale).coerceIn(0.16f, 0.88f)
+                    val primary = MaterialTheme.colorScheme.primary
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val rw = size.width * boxFraction
+                        val rh = size.height * boxFraction
+                        drawRect(
+                            color = primary,
+                            topLeft = Offset((size.width - rw) / 2f, (size.height - rh) / 2f),
+                            size = Size(rw, rh),
+                            style = Stroke(2.dp.toPx())
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(fluent.panelBottomStrong)
+                            .padding(vertical = 3.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "RADAR ${formatZoomLabel(desiredZoom)}",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
 
         // Audio VU Meter in Video Mode
         if (currentMode == CameraMode.VIDEO) {
-            Row(
+            FluentGlassPanel(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 96.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(top = 112.dp),
+                shape = RoundedCornerShape(16.dp)
             ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                 if (isRecording) {
                     Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(Color.Red))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -1082,12 +1121,13 @@ fun CameraScreen(
                         .clip(RoundedCornerShape(4.dp))
                         .background(Color.White.copy(alpha = 0.2f))
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(audioVuLevel.coerceIn(0.05f, 1f))
-                            .background(if (audioVuLevel > 0.85f) Color.Red else Color(0xFF66BB6A))
-                    )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(audioVuLevel.coerceIn(0.05f, 1f))
+                                .background(if (audioVuLevel > 0.85f) Color.Red else Color(0xFF66BB6A))
+                        )
+                    }
                 }
             }
         }
@@ -1116,19 +1156,19 @@ fun CameraScreen(
         }
 
         captureStatusText?.let { status ->
-            Box(
+            FluentGlassPanel(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(top = 150.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.Black.copy(alpha = 0.78f))
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .padding(top = 150.dp),
+                shape = RoundedCornerShape(20.dp),
+                highOpacity = true
             ) {
                 Text(
                     text = status,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
                 )
             }
         }
@@ -1142,170 +1182,188 @@ fun CameraScreen(
             Box(modifier = Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.55f)))
         }
 
-        // TOP BAR
-        Column(
+        // FLOATING FLUENT TOP BAR
+        FluentGlassPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .background(Color.Black.copy(alpha = 0.55f))
-                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(22.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.Black.copy(alpha = 0.65f))
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val maxLbl = if (currentMode == CameraMode.VIDEO) hardwareMaxZoom else effectiveMaxZoom
-                    Text(
-                        text = String.format(Locale.US, "%.1fx / %.0fx", desiredZoom, maxLbl),
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (currentMode == CameraMode.MOON) {
-                        SmallToggleChip(timerOption.label, timerOption != TimerOption.OFF, Icons.Default.Timer) {
-                            timerOption = TimerOption.entries[(TimerOption.entries.indexOf(timerOption) + 1) % TimerOption.entries.size]
-                        }
-                        Spacer(modifier = Modifier.width(4.dp))
-                        SmallToggleChip("Quieto", gyroTriggerEnabled, Icons.Default.Vibration) {
-                            gyroTriggerEnabled = !gyroTriggerEnabled
-                        }
-                        Spacer(modifier = Modifier.width(4.dp))
-                        SmallToggleChip("5x", stackingEnabled, Icons.Default.Layers) {
-                            stackingEnabled = !stackingEnabled
-                        }
-                    }
-
-                    if (isManualMode) {
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (manualFocusEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.15f))
-                                .clickable {
-                                    manualFocusEnabled = !manualFocusEnabled
-                                    if (manualFocusEnabled) focusDistance = 0.0f
-                                }
-                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = if (manualFocusEnabled) "MF ∞" else "AF",
-                                color = if (manualFocusEnabled) Color.Black else Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    if (currentMode != CameraMode.VIDEO) {
-                        IconButton(onClick = { showHistogram = !showHistogram }, modifier = Modifier.size(32.dp)) {
-                            Icon(
-                                Icons.Default.BarChart,
-                                contentDescription = "Histograma",
-                                tint = if (showHistogram) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.6f),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = { gridType = GridType.entries[(GridType.entries.indexOf(gridType) + 1) % GridType.entries.size] },
-                        modifier = Modifier.size(32.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(fluent.chipInactive)
+                            .border(0.8.dp, fluent.borderSubtle, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
-                        Icon(
-                            Icons.Default.GridOn,
-                            contentDescription = "Cuadrícula",
-                            tint = if (gridType != GridType.NONE) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.6f),
-                            modifier = Modifier.size(18.dp)
+                        val maxLbl = if (currentMode == CameraMode.VIDEO) hardwareMaxZoom else effectiveMaxZoom
+                        Text(
+                            text = "${formatZoomLabel(desiredZoom)} / ${formatZoomLabel(maxLbl)}",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
 
-                    IconButton(onClick = { showSettingsDialog = true }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Settings, contentDescription = "Ajustes", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (currentMode == CameraMode.MOON) {
+                            SmallToggleChip(timerOption.label, timerOption != TimerOption.OFF, Icons.Default.Timer) {
+                                timerOption = TimerOption.entries[(TimerOption.entries.indexOf(timerOption) + 1) % TimerOption.entries.size]
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            SmallToggleChip("Quieto", gyroTriggerEnabled, Icons.Default.Vibration) {
+                                gyroTriggerEnabled = !gyroTriggerEnabled
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            SmallToggleChip("5x", stackingEnabled, Icons.Default.Layers) {
+                                stackingEnabled = !stackingEnabled
+                            }
+                        }
 
-            // Secondary mode-specific chips
-            if (currentMode == CameraMode.MOON || currentMode == CameraMode.PRO) {
-                Spacer(modifier = Modifier.height(5.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    if (currentMode == CameraMode.MOON) {
-                        SmallToggleChip("Anti-Halo", antiHaloEnabled, Icons.Default.CenterFocusStrong) { antiHaloEnabled = !antiHaloEnabled }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        SmallToggleChip("Cráter+", enhanceDetail, Icons.Default.AutoFixHigh) { enhanceDetail = !enhanceDetail }
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-                    SmallToggleChip("Cebras", showZebras, Icons.Default.Brightness6) { showZebras = !showZebras }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    SmallToggleChip("Peaking", showPeaking, Icons.Default.CenterFocusStrong) { showPeaking = !showPeaking }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    SmallToggleChip("Roja", nightVision, Icons.Default.NightsStay, onToggleNightVision)
-                }
-            } else if (currentMode == CameraMode.VIDEO) {
-                Spacer(modifier = Modifier.height(5.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    SmallToggleChip(if (videoUhd) "4K" else "1080p", videoUhd, Icons.Default.Settings) { if (!isRecording) videoUhd = !videoUhd }
-                    Spacer(modifier = Modifier.width(5.dp))
-                    SmallToggleChip(videoFps.label, true, Icons.Default.ShutterSpeed) {
-                        videoFps = VideoFps.entries[(VideoFps.entries.indexOf(videoFps) + 1) % VideoFps.entries.size]
-                    }
-                    Spacer(modifier = Modifier.width(5.dp))
-                    SmallToggleChip("180°", videoRule180, Icons.Default.ShutterSpeed) { videoRule180 = !videoRule180 }
-                    Spacer(modifier = Modifier.width(5.dp))
-                    SmallToggleChip("21:9", videoCineMask, Icons.Default.GridOn) { videoCineMask = !videoCineMask }
-                    Spacer(modifier = Modifier.width(5.dp))
-                    SmallToggleChip("Lock", videoAeAfLocked, Icons.Default.Lock) { videoAeAfLocked = !videoAeAfLocked }
-                }
-            }
-
-            if (backLenses.size > 1) {
-                Spacer(modifier = Modifier.height(5.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                    backLenses.forEachIndexed { index, lens ->
-                        val isSelected = selectedCameraId == lens.cameraId || (selectedCameraId == null && index == 0)
-                        Box(
-                            modifier = Modifier
-                                .padding(horizontal = 4.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isSelected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.16f))
-                                .clickable {
-                                    selectedCameraId = lens.cameraId
-                                    desiredZoom = 1f
+                        if (isManualMode) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            FluentChip(
+                                text = if (manualFocusEnabled) "MF ∞" else "AF",
+                                active = manualFocusEnabled,
+                                onClick = {
+                                    manualFocusEnabled = !manualFocusEnabled
+                                    if (manualFocusEnabled) focusDistance = 0.0f
                                 }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+
+                        if (currentMode != CameraMode.VIDEO) {
+                            IconButton(
+                                onClick = {
+                                    performLightHaptic(view)
+                                    showHistogram = !showHistogram
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.BarChart,
+                                    contentDescription = "Histograma",
+                                    tint = if (showHistogram) MaterialTheme.colorScheme.primary else fluent.contentSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = {
+                                performLightHaptic(view)
+                                gridType = GridType.entries[(GridType.entries.indexOf(gridType) + 1) % GridType.entries.size]
+                            },
+                            modifier = Modifier.size(32.dp)
                         ) {
-                            Text(lens.label, color = if (isSelected) Color.Black else Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(
+                                Icons.Default.GridOn,
+                                contentDescription = "Cuadrícula",
+                                tint = if (gridType != GridType.NONE) MaterialTheme.colorScheme.primary else fluent.contentSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                performLightHaptic(view)
+                                showSettingsDialog = true
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = "Ajustes", tint = fluent.contentPrimary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                // Secondary mode-specific chips
+                if (currentMode == CameraMode.MOON || currentMode == CameraMode.PRO) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (currentMode == CameraMode.MOON) {
+                            SmallToggleChip("Anti-Halo", antiHaloEnabled, Icons.Default.CenterFocusStrong) { antiHaloEnabled = !antiHaloEnabled }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            SmallToggleChip("Cráter+", enhanceDetail, Icons.Default.AutoFixHigh) { enhanceDetail = !enhanceDetail }
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        SmallToggleChip("Cebras", showZebras, Icons.Default.Brightness6) { showZebras = !showZebras }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        SmallToggleChip("Peaking", showPeaking, Icons.Default.CenterFocusStrong) { showPeaking = !showPeaking }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        SmallToggleChip("Roja", nightVision, Icons.Default.NightsStay, onToggleNightVision)
+                    }
+                } else if (currentMode == CameraMode.VIDEO) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        SmallToggleChip(if (videoUhd) "4K" else "1080p", videoUhd, Icons.Default.Settings) { if (!isRecording) videoUhd = !videoUhd }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        SmallToggleChip(videoFps.label, true, Icons.Default.ShutterSpeed) {
+                            videoFps = VideoFps.entries[(VideoFps.entries.indexOf(videoFps) + 1) % VideoFps.entries.size]
+                        }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        SmallToggleChip("180°", videoRule180, Icons.Default.ShutterSpeed) { videoRule180 = !videoRule180 }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        SmallToggleChip("21:9", videoCineMask, Icons.Default.GridOn) { videoCineMask = !videoCineMask }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        SmallToggleChip("Lock", videoAeAfLocked, Icons.Default.Lock) { videoAeAfLocked = !videoAeAfLocked }
+                    }
+                }
+
+                if (backLenses.size > 1) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        backLenses.forEachIndexed { index, lens ->
+                            val isSelected = selectedCameraId == lens.cameraId || (selectedCameraId == null && index == 0)
+                            FluentChip(
+                                text = lens.label,
+                                active = isSelected,
+                                modifier = Modifier.padding(horizontal = 3.dp),
+                                onClick = {
+                                    selectedCameraId = lens.cameraId
+                                    desiredZoom = 1f.coerceIn(minZoomRatio, effectiveMaxZoom)
+                                }
+                            )
                         }
                     }
                 }
             }
         }
 
-        // BOTTOM CONTROLS PANEL
-        Column(
+        // FLOATING FLUENT BOTTOM CONTROLS DECK
+        FluentGlassPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
-                .background(Color.Black.copy(alpha = 0.68f))
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(24.dp),
+            highOpacity = true
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
             // Mode-specific controls
             when (currentMode) {
                 CameraMode.PRO -> {
@@ -1476,46 +1534,20 @@ fun CameraScreen(
                 }
             }
 
-            // Zoom presets & Slider (hidden in Panorama for clean stitching)
+            // Dynamic Fluent ZoomDial (hidden in Panorama for clean stitching)
             if (currentMode != CameraMode.PANORAMA) {
-                val maxZ = if (currentMode == CameraMode.VIDEO) hardwareMaxZoom else effectiveMaxZoom
-                val presetsZoom = remember(minZoomRatio, maxZ) {
-                    if (maxZ <= 12f) listOf(1f to "1x", 2f to "2x", 5f to "5x", maxZ to "${maxZ.roundToInt()}x")
-                    else listOf(1f to "1x", 5f to "5x", 10f to "10x", 30f to "30x", maxZ to "60x")
-                }
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    presetsZoom.forEach { (ratio, label) ->
-                        val isSelected = abs(desiredZoom - ratio) < (if (ratio >= 10f) 1.5f else 0.3f)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(if (isSelected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.15f))
-                                .clickable { applyZoom(ratio) }
-                                .padding(horizontal = 12.dp, vertical = 4.dp)
-                        ) {
-                            Text(label, color = if (isSelected) Color.Black else Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                val sliderProgress = remember(desiredZoom, minZoomRatio, maxZ) {
-                    val span = (maxZ - minZoomRatio).coerceAtLeast(1f)
-                    sqrt(((desiredZoom - minZoomRatio) / span).coerceIn(0f, 1f))
-                }
-                Slider(
-                    value = sliderProgress,
-                    onValueChange = { t ->
-                        val span = (maxZ - minZoomRatio).coerceAtLeast(1f)
-                        applyZoom(minZoomRatio + span * (t * t))
-                    },
-                    valueRange = 0f..1f,
-                    modifier = Modifier.fillMaxWidth().height(26.dp),
-                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.3f))
+                Spacer(modifier = Modifier.height(4.dp))
+                ZoomDial(
+                    currentZoom = desiredZoom,
+                    minZoom = minZoomRatio,
+                    maxZoom = if (currentMode == CameraMode.VIDEO) hardwareMaxZoom else effectiveMaxZoom,
+                    onZoomChange = { applyZoom(it) },
+                    accentColor = MaterialTheme.colorScheme.primary
                 )
+                Spacer(modifier = Modifier.height(4.dp))
             }
 
-            // Modular Mode Carousel (Scrollable)
+            // Modular Mode Carousel (Scrollable with smooth animated indicator & haptics)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1525,23 +1557,47 @@ fun CameraScreen(
             ) {
                 visibleModes.forEach { mode ->
                     val selected = mode == currentMode
+                    val modeBg by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent,
+                        animationSpec = tween(160),
+                        label = "modeBg"
+                    )
+                    val modeText by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.primary else fluent.contentSecondary,
+                        animationSpec = tween(160),
+                        label = "modeText"
+                    )
+                    val modeBorder by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f) else Color.Transparent,
+                        animationSpec = tween(160),
+                        label = "modeBorder"
+                    )
+                    val interaction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
-                            .padding(horizontal = 4.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent)
-                            .clickable { switchMode(mode) }
+                            .padding(horizontal = 3.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(modeBg)
+                            .border(0.8.dp, modeBorder, RoundedCornerShape(16.dp))
+                            .clickable(interactionSource = interaction, indication = null) {
+                                if (!selected) {
+                                    performTickHaptic(view)
+                                    switchMode(mode)
+                                }
+                            }
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = mode.label,
-                            color = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f),
+                            color = modeText,
                             fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                         )
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(4.dp))
 
             // Capture Row: Thumbnail | Shutter / Record | Mini-Editor
             Row(
@@ -1551,11 +1607,12 @@ fun CameraScreen(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.White.copy(alpha = 0.15f))
-                        .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                        .size(50.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(fluent.chipInactive)
+                        .border(0.8.dp, fluent.borderSubtle, RoundedCornerShape(14.dp))
                         .clickable(enabled = lastPhotoUri != null) {
+                            performLightHaptic(view)
                             lastPhotoUri?.let { uri ->
                                 val intent = Intent(Intent.ACTION_VIEW).apply {
                                     setDataAndType(uri, "image/*")
@@ -1570,41 +1627,68 @@ fun CameraScreen(
                     if (bmp != null) {
                         Image(bmp.asImageBitmap(), contentDescription = "Última foto", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                     } else {
-                        Icon(Icons.Default.PhotoLibrary, contentDescription = "Galería", tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.size(22.dp))
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = "Galería", tint = fluent.contentSecondary, modifier = Modifier.size(22.dp))
                     }
                 }
 
-                // Shutter / Video Record Button
+                // Shutter / Video Record Button with Fluent spring press feedback
+                val shutterInteraction = remember { MutableInteractionSource() }
+                val shutterPressed by shutterInteraction.collectIsPressedAsState()
+                val shutterScale by animateFloatAsState(
+                    targetValue = if (shutterPressed) 0.90f else 1f,
+                    animationSpec = spring(stiffness = 700f),
+                    label = "shutterScale"
+                )
                 val shutterAlpha by animateFloatAsState(if (isCapturing) 0.5f else 1f, label = "shutter")
-                val innerColor = when {
-                    currentMode == CameraMode.VIDEO -> Color.Red
-                    isManualMode -> MaterialTheme.colorScheme.primary
-                    else -> Color.White
-                }
+                val innerColor by animateColorAsState(
+                    targetValue = when {
+                        currentMode == CameraMode.VIDEO -> Color.Red
+                        isManualMode -> MaterialTheme.colorScheme.primary
+                        else -> fluent.contentPrimary
+                    },
+                    animationSpec = tween(200),
+                    label = "shutterInner"
+                )
                 Box(
                     modifier = Modifier
-                        .size(66.dp)
+                        .size(68.dp)
+                        .graphicsLayer(scaleX = shutterScale, scaleY = shutterScale)
                         .alpha(shutterAlpha)
                         .clip(CircleShape)
-                        .border(4.dp, Color.White, CircleShape)
+                        .border(3.dp, fluent.contentPrimary.copy(alpha = 0.92f), CircleShape)
                         .padding(6.dp)
-                        .clip(if (isRecording) RoundedCornerShape(8.dp) else CircleShape)
+                        .clip(if (isRecording) RoundedCornerShape(10.dp) else CircleShape)
                         .background(innerColor)
-                        .clickable(enabled = !isCapturing) { triggerCapture() },
+                        .clickable(
+                            interactionSource = shutterInteraction,
+                            indication = null,
+                            enabled = !isCapturing
+                        ) {
+                            performLightHaptic(view)
+                            triggerCapture()
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     if (isCapturing) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = Color.Black, strokeWidth = 3.dp)
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 3.dp)
                     }
                 }
 
                 // Mini-Editor Button
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (lastPhotoUri != null) Color.White.copy(alpha = 0.16f) else Color.Transparent)
-                        .clickable(enabled = lastPhotoUri != null) { showMiniEditor = true },
+                        .size(50.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (lastPhotoUri != null) fluent.chipInactive else Color.Transparent)
+                        .border(
+                            0.8.dp,
+                            if (lastPhotoUri != null) fluent.borderSubtle else Color.Transparent,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .clickable(enabled = lastPhotoUri != null) {
+                            performLightHaptic(view)
+                            showMiniEditor = true
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     if (lastPhotoUri != null) {
@@ -1612,6 +1696,7 @@ fun CameraScreen(
                     }
                 }
             }
+        }
         }
     }
 
@@ -1715,24 +1800,13 @@ private fun SmallToggleChip(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     onClick: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (active) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.14f))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(icon, contentDescription = text, tint = if (active) Color.Black else Color.White, modifier = Modifier.size(13.dp))
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(text, color = if (active) Color.Black else Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-    }
+    FluentChip(text = text, active = active, icon = icon, onClick = onClick)
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
 private fun readCamera2Capabilities(
     boundCamera: Camera,
-    onCapabilities: (Boolean, Range<Long>?, Range<Int>?, Float) -> Unit
+    onCapabilities: (Boolean, Range<Long>?, Range<Int>?, Float, Float) -> Unit
 ) {
     val cam2Info = Camera2CameraInfo.from(boundCamera.cameraInfo)
     val aeModes = cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
@@ -1740,7 +1814,8 @@ private fun readCamera2Capabilities(
     val expRange = cam2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
     val isoRange = cam2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
     val minFocus = cam2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
-    onCapabilities(aeManual, expRange, isoRange, minFocus)
+    val maxDigitalZoom = cam2Info.getCameraCharacteristic(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+    onCapabilities(aeManual, expRange, isoRange, minFocus, maxDigitalZoom)
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
