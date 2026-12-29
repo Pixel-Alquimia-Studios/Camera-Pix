@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -84,11 +85,15 @@ fun MiniEditorDialog(
     val scope = rememberCoroutineScope()
 
     var originalBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    // Bitmap con crop + Nitidez/Anti-Halo horneados. Luz/Contraste/Color NUNCA se hornean aquí:
+    // se aplican en vivo vía ColorFilter en GPU (cero lag arrastrando sliders).
+    var effectsBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    // Se recicla con dos generaciones de margen para no reciclar un bitmap aún dibujado.
+    var staleEffects by remember { mutableStateOf<Bitmap?>(null) }
 
-    var exposure by remember { mutableFloatStateOf(0f) }       // -100..100
-    var contrast by remember { mutableFloatStateOf(1f) }       // 0.5..2.0
-    var saturation by remember { mutableFloatStateOf(1f) }     // 0.0..2.0
+    var exposure by remember { mutableFloatStateOf(0f) }       // -80..80
+    var contrast by remember { mutableFloatStateOf(1f) }       // 0.6..1.8
+    var saturation by remember { mutableFloatStateOf(1f) }     // 0.0..1.8
     var applySharpen by remember { mutableStateOf(false) }
     var applyAntiHalo by remember { mutableStateOf(false) }
     var cropAspect by remember { mutableStateOf(CropAspect.ORIG) }
@@ -101,11 +106,29 @@ fun MiniEditorDialog(
         }
     }
 
-    LaunchedEffect(originalBitmap, exposure, contrast, saturation, applySharpen, applyAntiHalo, cropAspect) {
+    // Render real de Bitmap SOLO cuando cambian crop / Nitidez / Anti-Halo (efectos no-GPU).
+    // Al soltar los sliders no hay que renderizar nada: el color ya es GPU-live.
+    LaunchedEffect(originalBitmap, applySharpen, applyAntiHalo, cropAspect) {
         val base = originalBitmap ?: return@LaunchedEffect
-        previewBitmap = withContext(Dispatchers.Default) {
-            renderEdit(base, exposure, contrast, saturation, applySharpen, applyAntiHalo, cropAspect)
+        val rendered = if (applySharpen || applyAntiHalo || cropAspect != CropAspect.ORIG) {
+            withContext(Dispatchers.Default) {
+                renderEffectsPreview(base, applyAntiHalo, applySharpen, cropAspect)
+            }
+        } else {
+            null
         }
+        staleEffects?.let { if (!it.isRecycled) it.recycle() }
+        staleEffects = effectsBitmap?.takeIf { it !== rendered }
+        effectsBitmap = rendered
+    }
+
+    // Filtro GPU compartido por todo el pipeline de color en vivo (Compose ColorFilter).
+    val liveColorFilter = remember(exposure, contrast, saturation) {
+        androidx.compose.ui.graphics.ColorFilter.colorMatrix(
+            androidx.compose.ui.graphics.ColorMatrix(
+                buildColorMatrix(exposure, contrast, saturation).array
+            )
+        )
     }
 
     Dialog(
@@ -134,7 +157,7 @@ fun MiniEditorDialog(
                         fontWeight = FontWeight.SemiBold
                     )
                     Button(
-                        enabled = !isSaving && previewBitmap != null,
+                        enabled = !isSaving && originalBitmap != null,
                         onClick = {
                             isSaving = true
                             scope.launch {
@@ -146,7 +169,7 @@ fun MiniEditorDialog(
                                     )
                                     val uri = exportCleanJpeg(context, edited)
                                     edited.recycle()
-                                    if (full != edited) full.recycle()
+                                    if (full !== edited) full.recycle()
                                     uri
                                 }
                                 isSaving = false
@@ -177,14 +200,33 @@ fun MiniEditorDialog(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    val bmpToShow = if (showingOriginal) originalBitmap else previewBitmap
-                    bmpToShow?.let { bmp ->
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Preview",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                    if (showingOriginal) {
+                        originalBitmap?.let { bmp ->
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Original",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    } else {
+                        val base = effectsBitmap ?: originalBitmap
+                        if (base != null) {
+                            val ratio = cropAspect.ratio
+                            Image(
+                                bitmap = base.asImageBitmap(),
+                                contentDescription = "Preview",
+                                contentScale = if (ratio != null) ContentScale.Crop else ContentScale.Fit,
+                                colorFilter = liveColorFilter,
+                                modifier = if (ratio != null) {
+                                    Modifier
+                                        .fillMaxSize()
+                                        .aspectRatio(ratio)
+                                } else {
+                                    Modifier.fillMaxSize()
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -262,6 +304,69 @@ private fun EditorSlider(
     }
 }
 
+/**
+ * Matriz de color compartida por el preview en GPU (ColorMatrixColorFilter) y el export.
+ */
+private fun buildColorMatrix(exposure: Float, contrast: Float, saturation: Float): ColorMatrix {
+    val cm = ColorMatrix().apply { setSaturation(saturation) }
+    val t = 128f * (1f - contrast) + exposure
+    cm.postConcat(
+        ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, t,
+                0f, contrast, 0f, 0f, t,
+                0f, 0f, contrast, 0f, t,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
+    return cm
+}
+
+/**
+ * Center-crop reutilizable. Devuelve [src] intacto cuando el aspecto es ORIG.
+ */
+private fun cropToAspect(src: Bitmap, aspect: CropAspect): Bitmap {
+    val targetRatio = aspect.ratio ?: return src
+    val w = src.width
+    val h = src.height
+    val currentRatio = w.toFloat() / h
+    return if (currentRatio > targetRatio) {
+        val newW = (h * targetRatio).roundToInt().coerceIn(1, w)
+        Bitmap.createBitmap(src, (w - newW) / 2, 0, newW, h)
+    } else {
+        val newH = (w / targetRatio).roundToInt().coerceIn(1, h)
+        Bitmap.createBitmap(src, 0, (h - newH) / 2, w, newH)
+    }
+}
+
+/**
+ * Preview asíncrono SOLO con los efectos no-GPU (crop + Anti-Halo + Nitidez).
+ * Nunca recicla ni muta [src] (puede ser el bitmap original en pantalla).
+ */
+private fun renderEffectsPreview(
+    src: Bitmap,
+    antiHalo: Boolean,
+    sharpen: Boolean,
+    cropAspect: CropAspect
+): Bitmap {
+    var out = cropToAspect(src, cropAspect)
+    if (antiHalo) {
+        val cleaned = BurstProcessor.removeChromaticHalo(out)
+        if (cleaned !== out && out !== src) out.recycle()
+        out = cleaned
+    }
+    if (sharpen) {
+        val sharp = BurstProcessor.enhanceMoonDetail(out)
+        if (sharp !== out && out !== src) out.recycle()
+        out = sharp
+    }
+    return out
+}
+
+/**
+ * Render final completo (crop + color + efectos). Se usa al exportar a resolución completa.
+ */
 private fun renderEdit(
     src: Bitmap,
     exposure: Float,
@@ -271,51 +376,25 @@ private fun renderEdit(
     antiHalo: Boolean,
     cropAspect: CropAspect
 ): Bitmap {
-    // 1. Crop aspect if requested
-    val cropped = cropAspect.ratio?.let { targetRatio ->
-        val w = src.width
-        val h = src.height
-        val currentRatio = w.toFloat() / h
-        if (currentRatio > targetRatio) {
-            val newW = (h * targetRatio).roundToInt().coerceIn(1, w)
-            Bitmap.createBitmap(src, (w - newW) / 2, 0, newW, h)
-        } else {
-            val newH = (w / targetRatio).roundToInt().coerceIn(1, h)
-            Bitmap.createBitmap(src, 0, (h - newH) / 2, w, newH)
-        }
-    } ?: src.copy(Bitmap.Config.ARGB_8888, true)
-
-    // 2. ColorMatrix (Exposure + Contrast + Saturation)
-    val cm = ColorMatrix()
-    val satMatrix = ColorMatrix().apply { setSaturation(saturation) }
-    cm.postConcat(satMatrix)
-
-    val t = 128f * (1f - contrast) + exposure
-    val contrastMatrix = ColorMatrix(
-        floatArrayOf(
-            contrast, 0f, 0f, 0f, t,
-            0f, contrast, 0f, 0f, t,
-            0f, 0f, contrast, 0f, t,
-            0f, 0f, 0f, 1f, 0f
-        )
-    )
-    cm.postConcat(contrastMatrix)
+    val cropped = cropToAspect(src, cropAspect)
 
     val out = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(out)
-    val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(cm) }
+    val paint = Paint().apply {
+        colorFilter = ColorMatrixColorFilter(buildColorMatrix(exposure, contrast, saturation))
+    }
     canvas.drawBitmap(cropped, 0f, 0f, paint)
-    if (cropped != src) cropped.recycle()
+    if (cropped !== src) cropped.recycle()
 
     var finalBmp = out
     if (antiHalo) {
         val cleaned = BurstProcessor.removeChromaticHalo(finalBmp)
-        if (cleaned != finalBmp) finalBmp.recycle()
+        if (cleaned !== finalBmp) finalBmp.recycle()
         finalBmp = cleaned
     }
     if (sharpen) {
         val sharp = BurstProcessor.enhanceMoonDetail(finalBmp)
-        if (sharp != finalBmp) finalBmp.recycle()
+        if (sharp !== finalBmp) finalBmp.recycle()
         finalBmp = sharp
     }
     return finalBmp

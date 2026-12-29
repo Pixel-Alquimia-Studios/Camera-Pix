@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
@@ -11,8 +12,8 @@ android {
         applicationId = "com.mooncamera.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "3.2.0"
+        versionCode = 9
+        versionName = "3.3.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -22,6 +23,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Firmado con clave debug para que los APK publicados en GitHub Releases sean instalables.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -40,10 +43,7 @@ android {
 
     buildFeatures {
         compose = true
-    }
-
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.14"
+        buildConfig = true
     }
 
     packaging {

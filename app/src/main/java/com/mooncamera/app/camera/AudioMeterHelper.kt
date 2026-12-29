@@ -7,10 +7,9 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -20,14 +19,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+/**
+ * Returns the raw VU [androidx.compose.runtime.State] so callers can read the level inside an
+ * isolated composable and avoid recomposing the whole screen on every audio tick.
+ */
 @Composable
-fun rememberAudioVuLevel(enabled: Boolean): Float {
+fun rememberAudioVuLevel(enabled: Boolean): MutableFloatState {
     val context = LocalContext.current
-    var level by remember { mutableFloatStateOf(0f) }
+    val level = remember { mutableFloatStateOf(0f) }
 
     DisposableEffect(enabled) {
         if (!enabled || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            level = 0f
+            level.floatValue = 0f
             onDispose { }
         } else {
             var recorder: AudioRecord? = null
@@ -60,13 +63,13 @@ fun rememberAudioVuLevel(enabled: Boolean): Float {
                                     if (v > peak) peak = v
                                 }
                                 val norm = (peak / 24000f).coerceIn(0f, 1f)
-                                level = level * 0.5f + norm * 0.5f
+                                level.floatValue = level.floatValue * 0.5f + norm * 0.5f
                             }
                         }
                     }
                 }
             } catch (_: Exception) {
-                level = 0f
+                level.floatValue = 0f
             }
 
             onDispose {

@@ -46,8 +46,10 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -95,6 +97,7 @@ import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -113,6 +116,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.State
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -147,8 +151,10 @@ import com.mooncamera.app.model.PresetStorage
 import com.mooncamera.app.model.TimerOption
 import com.mooncamera.app.model.VideoFps
 import com.mooncamera.app.model.kelvinToRggb
+import com.mooncamera.app.BuildConfig
 import com.mooncamera.app.ui.CameraInspectorDialog
 import com.mooncamera.app.ui.MiniEditorDialog
+import com.mooncamera.app.ui.UpdateAvailableDialog
 import com.mooncamera.app.ui.components.FluentChip
 import com.mooncamera.app.ui.components.FluentGlassPanel
 import com.mooncamera.app.ui.components.ZoomDial
@@ -156,6 +162,8 @@ import com.mooncamera.app.ui.components.formatZoomLabel
 import com.mooncamera.app.ui.components.performLightHaptic
 import com.mooncamera.app.ui.components.performTickHaptic
 import com.mooncamera.app.ui.theme.LocalFluentColors
+import com.mooncamera.app.update.UpdateChecker
+import com.mooncamera.app.update.UpdateInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
@@ -194,6 +202,12 @@ private val SHUTTER_PRESETS_NS = listOf(
     1_000_000_000L to "1.0s"
 )
 
+/** Tope a partir del cual no se aplica zoom digital extendido (el hardware ya reporta más). */
+private const val EXTENDED_DIGITAL_ZOOM_THRESHOLD = 10.5f
+
+/** Factor de zoom digital extendido cuando el hardware solo reporta ~10x (10x -> 60x). */
+private const val EXTENDED_DIGITAL_ZOOM_FACTOR = 6f
+
 @Composable
 fun CameraScreen(
     nightVision: Boolean,
@@ -206,11 +220,13 @@ fun CameraScreen(
     val motionState = rememberDeviceMotionState()
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val captureExecutor = remember { Executors.newSingleThreadExecutor() }
+    val telemetry = remember { LiveTelemetryState() }
 
     DisposableEffect(Unit) {
         onDispose {
             analysisExecutor.shutdown()
             captureExecutor.shutdown()
+            telemetry.release()
         }
     }
 
@@ -219,27 +235,31 @@ fun CameraScreen(
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var isRecording by remember { mutableStateOf(false) }
-    var recordingSeconds by remember { mutableIntStateOf(0) }
+    val recordingSecondsState = remember { mutableIntStateOf(0) }
 
     // Mode & Modular Carousel state
-    var currentMode by remember { mutableStateOf(CameraMode.MOON) }
+    var currentMode by remember { mutableStateOf(CameraMode.PHOTO) }
     var hiddenModes by remember { mutableStateOf(PresetStorage.loadHiddenModes(context)) }
     val visibleModes = remember(hiddenModes) {
         CameraMode.entries.filter { it !in hiddenModes }.ifEmpty { listOf(CameraMode.PHOTO) }
     }
 
     // Overlays & Tools
-    var gridType by remember { mutableStateOf(GridType.CROSSHAIR) }
+    var gridType by remember { mutableStateOf(GridType.THIRDS) }
     var showHorizonLevel by remember { mutableStateOf(true) }
     var showHistogram by remember { mutableStateOf(false) }
     var showZebras by remember { mutableStateOf(false) }
     var showPeaking by remember { mutableStateOf(false) }
-    var telemetry by remember { mutableStateOf(LiveTelemetry()) }
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showInspectorDialog by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var showMiniEditor by remember { mutableStateOf(false) }
+
+    // Update check (GitHub Releases)
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateStatusMessage by remember { mutableStateOf<String?>(null) }
 
     // Presets
     var presets by remember { mutableStateOf(PresetStorage.loadPresets(context)) }
@@ -252,15 +272,26 @@ fun CameraScreen(
     var minZoomRatio by remember { mutableFloatStateOf(1f) }
     var hardwareMaxZoom by remember { mutableFloatStateOf(1f) }
     var camera2MaxDigitalZoom by remember { mutableFloatStateOf(1f) }
+    var camera2ZoomRatioMax by remember { mutableFloatStateOf(1f) }
     var desiredZoom by remember { mutableFloatStateOf(1f) }
 
-    val effectiveMaxZoom = remember(hardwareMaxZoom, camera2MaxDigitalZoom, currentMode, minZoomRatio) {
-        if (currentMode == CameraMode.VIDEO) {
-            hardwareMaxZoom.coerceAtLeast(minZoomRatio)
+    /**
+     * Máximo real de zoom del dispositivo combinando CameraX (ZoomState) con Camera2
+     * (SCALER_AVAILABLE_MAX_DIGITAL_ZOOM + CONTROL_ZOOM_RATIO_RANGE).
+     * Si la cadena solo reporta ~10x, habilita zoom digital extendido "limpio" (escala de
+     * preview + recorte en el burst) hasta 6x ese tope (ej. 10x -> 60x en el Xiaomi 15T).
+     */
+    fun computeMaxAllowedZoom(): Float {
+        val base = max(hardwareMaxZoom, max(camera2MaxDigitalZoom, camera2ZoomRatioMax))
+            .coerceAtLeast(minZoomRatio)
+        return if (currentMode == CameraMode.VIDEO || base > EXTENDED_DIGITAL_ZOOM_THRESHOLD) {
+            base
         } else {
-            max(hardwareMaxZoom, camera2MaxDigitalZoom).coerceAtLeast(minZoomRatio)
+            base * EXTENDED_DIGITAL_ZOOM_FACTOR
         }
     }
+
+    val effectiveMaxZoom = computeMaxAllowedZoom()
     val digitalScale = if (desiredZoom > hardwareMaxZoom && hardwareMaxZoom > 0f && currentMode != CameraMode.VIDEO) {
         (desiredZoom / hardwareMaxZoom).coerceAtLeast(1f)
     } else {
@@ -321,6 +352,7 @@ fun CameraScreen(
     var maxExposureIndex by remember { mutableIntStateOf(0) }
     var exposureStepEv by remember { mutableFloatStateOf(0.5f) }
     var currentExposureIndex by remember { mutableIntStateOf(0) }
+    var showEvBar by remember { mutableStateOf(false) }
 
     // Tap-to-focus & capture status
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
@@ -339,8 +371,7 @@ fun CameraScreen(
     }
 
     fun applyZoom(targetZoom: Float) {
-        val maxAllowed = if (currentMode == CameraMode.VIDEO) hardwareMaxZoom else effectiveMaxZoom
-        val clamped = targetZoom.coerceIn(minZoomRatio, maxAllowed)
+        val clamped = targetZoom.coerceIn(minZoomRatio, computeMaxAllowedZoom())
         desiredZoom = clamped
         val hwZoom = clamped.coerceIn(minZoomRatio, hardwareMaxZoom)
         camera?.cameraControl?.setZoomRatio(hwZoom)
@@ -450,7 +481,7 @@ fun CameraScreen(
                                     computeZebras = { showZebras },
                                     computePeaking = { showPeaking },
                                     computeRadar = { desiredZoom >= 15f && currentMode != CameraMode.VIDEO },
-                                    onTelemetry = { telemetry = it }
+                                    onTelemetry = { telemetry.publish(it) }
                                 )
                             )
                         }
@@ -461,26 +492,21 @@ fun CameraScreen(
 
                 camera = boundCamera
 
-                readCamera2Capabilities(boundCamera) { aeManual, expRange, isoRange, minFocusDist, maxDigitalZoom ->
-                    manualExposureSupported = aeManual
-                    if (expRange != null) {
-                        minExposureTimeNs = expRange.lower
-                        maxExposureTimeNs = expRange.upper
-                    }
-                    if (isoRange != null) {
-                        minIso = isoRange.lower
-                        maxIso = isoRange.upper
-                        manualIso = manualIso.coerceIn(minIso, maxIso)
-                    }
-                    minFocusDistance = minFocusDist
-                    camera2MaxDigitalZoom = maxDigitalZoom.coerceAtLeast(1f)
-                    val maxAllowed = if (currentMode == CameraMode.VIDEO) {
-                        hardwareMaxZoom.coerceAtLeast(minZoomRatio)
-                    } else {
-                        max(hardwareMaxZoom, camera2MaxDigitalZoom).coerceAtLeast(minZoomRatio)
-                    }
-                    desiredZoom = desiredZoom.coerceIn(minZoomRatio, maxAllowed)
+                val caps = readCamera2Capabilities(boundCamera)
+                manualExposureSupported = caps.manualExposure
+                caps.exposureRange?.let {
+                    minExposureTimeNs = it.lower
+                    maxExposureTimeNs = it.upper
                 }
+                caps.isoRange?.let {
+                    minIso = it.lower
+                    maxIso = it.upper
+                    manualIso = manualIso.coerceIn(minIso, maxIso)
+                }
+                minFocusDistance = caps.minFocusDistance
+                camera2MaxDigitalZoom = caps.maxDigitalZoom.coerceAtLeast(1f)
+                camera2ZoomRatioMax = caps.zoomRatioRange?.upper?.coerceAtLeast(1f) ?: 1f
+                desiredZoom = desiredZoom.coerceIn(minZoomRatio, computeMaxAllowedZoom())
 
                 val exposureState = boundCamera.cameraInfo.exposureState
                 exposureSupported = exposureState.isExposureCompensationSupported
@@ -509,10 +535,10 @@ fun CameraScreen(
     // Recording elapsed timer
     LaunchedEffect(isRecording) {
         if (isRecording) {
-            recordingSeconds = 0
+            recordingSecondsState.intValue = 0
             while (isRecording) {
                 delay(1000)
-                recordingSeconds++
+                recordingSecondsState.intValue++
             }
         }
     }
@@ -526,11 +552,7 @@ fun CameraScreen(
             val observer = Observer<androidx.camera.core.ZoomState> { state ->
                 minZoomRatio = state.minZoomRatio
                 hardwareMaxZoom = state.maxZoomRatio
-                val maxAllowed = if (currentMode == CameraMode.VIDEO) {
-                    state.maxZoomRatio.coerceAtLeast(state.minZoomRatio)
-                } else {
-                    max(state.maxZoomRatio, camera2MaxDigitalZoom).coerceAtLeast(state.minZoomRatio)
-                }
+                val maxAllowed = computeMaxAllowedZoom()
                 if (desiredZoom !in state.minZoomRatio..maxAllowed) {
                     desiredZoom = desiredZoom.coerceIn(state.minZoomRatio, maxAllowed)
                 }
@@ -921,31 +943,9 @@ fun CameraScreen(
             )
         }
 
-        // Zebras & Focus Peaking Live Overlays
+        // Zebras & Focus Peaking Live Overlays (aislados: los ticks de telemetría no recomponen la pantalla)
         if ((showZebras || showPeaking) && currentMode != CameraMode.VIDEO) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                if (showZebras) {
-                    telemetry.zebraPoints.forEach { pt ->
-                        val px = pt.x * size.width
-                        val py = pt.y * size.height
-                        drawLine(
-                            color = Color(0xFFFF5252).copy(alpha = 0.85f),
-                            start = Offset(px - 4f, py - 4f),
-                            end = Offset(px + 4f, py + 4f),
-                            strokeWidth = 2f
-                        )
-                    }
-                }
-                if (showPeaking) {
-                    telemetry.peakingPoints.forEach { pt ->
-                        drawCircle(
-                            color = Color(0xFF00E5FF).copy(alpha = 0.8f),
-                            radius = 2.5f,
-                            center = Offset(pt.x * size.width, pt.y * size.height)
-                        )
-                    }
-                }
-            }
+            ZebrasPeakingOverlay(showZebras, showPeaking, telemetry)
         }
 
         // Cine 21:9 letterbox mask in Video mode
@@ -1011,125 +1011,38 @@ fun CameraScreen(
             }
         }
 
-        // Live Histogram (top-left below bar)
+        // Live Histogram (top-left below bar, aislado del resto de la pantalla)
         if (showHistogram && currentMode != CameraMode.VIDEO) {
-            val primary = MaterialTheme.colorScheme.primary
-            FluentGlassPanel(
+            HistogramPanel(
+                telemetry,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(top = 112.dp, start = 12.dp)
-                    .size(width = 114.dp, height = 50.dp),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(6.dp)
-                ) {
-                    val bins = telemetry.histogram
-                    val barW = size.width / bins.size
-                    bins.forEachIndexed { idx, v ->
-                        val bh = size.height * v.coerceIn(0f, 1f)
-                        drawRect(
-                            color = primary.copy(alpha = 0.88f),
-                            topLeft = Offset(idx * barW, size.height - bh),
-                            size = Size((barW - 1f).coerceAtLeast(1f), bh)
-                        )
-                    }
-                }
-            }
+            )
         }
 
-        // PiP Radar de Encuadre when zoom >= 15x
+        // PiP Radar de Encuadre when zoom >= 15x (aislado de la telemetría)
         if (desiredZoom >= 15f && currentMode != CameraMode.VIDEO) {
-            FluentGlassPanel(
+            RadarPiPPanel(
+                telemetry = telemetry,
+                zoomLabel = formatZoomLabel(desiredZoom),
+                digitalScale = digitalScale,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 112.dp, end = 12.dp)
-                    .size(width = 90.dp, height = 114.dp),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    telemetry.radarThumbnail?.let { radarBmp ->
-                        Image(
-                            bitmap = radarBmp.asImageBitmap(),
-                            contentDescription = "Radar en vivo",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    val boxFraction = (1f / digitalScale).coerceIn(0.16f, 0.88f)
-                    val primary = MaterialTheme.colorScheme.primary
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val rw = size.width * boxFraction
-                        val rh = size.height * boxFraction
-                        drawRect(
-                            color = primary,
-                            topLeft = Offset((size.width - rw) / 2f, (size.height - rh) / 2f),
-                            size = Size(rw, rh),
-                            style = Stroke(2.dp.toPx())
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .background(fluent.panelBottomStrong)
-                            .padding(vertical = 3.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "RADAR ${formatZoomLabel(desiredZoom)}",
-                            color = MaterialTheme.colorScheme.primary,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
+            )
         }
 
-        // Audio VU Meter in Video Mode
+        // Audio VU Meter in Video Mode (aislado: el nivel de audio no recomponen la pantalla completa)
         if (currentMode == CameraMode.VIDEO) {
-            FluentGlassPanel(
+            VideoVuMeterPanel(
+                audioLevel = audioVuLevel,
+                isRecording = isRecording,
+                recordingSeconds = recordingSecondsState,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 112.dp),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                if (isRecording) {
-                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(Color.Red))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = String.format(Locale.US, "%02d:%02d", recordingSeconds / 60, recordingSeconds % 60),
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                }
-                Text("VU", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp)
-                Spacer(modifier = Modifier.width(6.dp))
-                Box(
-                    modifier = Modifier
-                        .width(90.dp)
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.White.copy(alpha = 0.2f))
-                ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(audioVuLevel.coerceIn(0.05f, 1f))
-                                .background(if (audioVuLevel > 0.85f) Color.Red else Color(0xFF66BB6A))
-                        )
-                    }
-                }
-            }
+                    .padding(top = 112.dp)
+            )
         }
 
         // Tap-to-focus ring
@@ -1502,21 +1415,39 @@ fun CameraScreen(
                 }
             } else if (currentMode == CameraMode.PHOTO && exposureSupported && maxExposureIndex > minExposureIndex) {
                 val evValue = currentExposureIndex * exposureStepEv
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Brightness6, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(String.format(Locale.US, "%+.1f EV", evValue), color = Color.White, fontSize = 11.sp, modifier = Modifier.width(52.dp))
-                    Slider(
-                        value = currentExposureIndex.toFloat(),
-                        onValueChange = { value ->
-                            val idx = value.roundToInt().coerceIn(minExposureIndex, maxExposureIndex)
-                            currentExposureIndex = idx
-                            camera?.cameraControl?.setExposureCompensationIndex(idx)
-                        },
-                        valueRange = minExposureIndex.toFloat()..maxExposureIndex.toFloat(),
-                        modifier = Modifier.weight(1f).height(28.dp),
-                        colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary)
-                    )
+                // Toggle compacto de EV: oculto por defecto, muestra el valor junto al sol si es != 0.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SmallToggleChip(
+                        text = if (evValue != 0f) String.format(Locale.US, "EV %+.1f", evValue) else "EV",
+                        active = showEvBar,
+                        icon = Icons.Default.WbSunny
+                    ) { showEvBar = !showEvBar }
+                }
+                AnimatedVisibility(
+                    visible = showEvBar,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Brightness6, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(String.format(Locale.US, "%+.1f EV", evValue), color = Color.White, fontSize = 11.sp, modifier = Modifier.width(52.dp))
+                        Slider(
+                            value = currentExposureIndex.toFloat(),
+                            onValueChange = { value ->
+                                val idx = value.roundToInt().coerceIn(minExposureIndex, maxExposureIndex)
+                                currentExposureIndex = idx
+                                camera?.cameraControl?.setExposureCompensationIndex(idx)
+                            },
+                            valueRange = minExposureIndex.toFloat()..maxExposureIndex.toFloat(),
+                            modifier = Modifier.weight(1f).height(28.dp),
+                            colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary)
+                        )
+                    }
                 }
             }
 
@@ -1703,7 +1634,7 @@ fun CameraScreen(
     if (showSettingsDialog) {
         AlertDialog(
             onDismissRequest = { showSettingsDialog = false },
-            title = { Text("Ajustes de Camera Pix v3.0", fontWeight = FontWeight.Bold) },
+            title = { Text("Ajustes de Camera Pix v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold) },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Row(
@@ -1746,6 +1677,40 @@ fun CameraScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     TextButton(onClick = { showSettingsDialog = false; showInspectorDialog = true }) {
                         Text("Abrir Camera2 Inspector (Hardware)")
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Camera Pix v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    )
+                    TextButton(
+                        enabled = !isCheckingUpdate,
+                        onClick = {
+                            if (!isCheckingUpdate) {
+                                updateStatusMessage = null
+                                isCheckingUpdate = true
+                                coroutineScope.launch {
+                                    updateInfo = UpdateChecker.checkForUpdate()
+                                    if (updateInfo == null) {
+                                        updateStatusMessage = "Ya tienes la última versión instalada ✔"
+                                    }
+                                    isCheckingUpdate = false
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isCheckingUpdate) "Buscando…" else "Buscar actualizaciones")
+                    }
+                    updateStatusMessage?.let { message ->
+                        Text(
+                            text = message,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             },
@@ -1791,6 +1756,10 @@ fun CameraScreen(
             }
         )
     }
+
+    updateInfo?.let { info ->
+        UpdateAvailableDialog(info = info, onDismiss = { updateInfo = null })
+    }
 }
 
 @Composable
@@ -1803,11 +1772,178 @@ private fun SmallToggleChip(
     FluentChip(text = text, active = active, icon = icon, onClick = onClick)
 }
 
-@OptIn(ExperimentalCamera2Interop::class)
-private fun readCamera2Capabilities(
-    boundCamera: Camera,
-    onCapabilities: (Boolean, Range<Long>?, Range<Int>?, Float, Float) -> Unit
+/**
+ * Zebras & peaking aislados en su propio composable: los updates de [LiveTelemetryState]
+ * solo recomponen este Canvas y no la [CameraScreen] completa.
+ */
+@Composable
+private fun ZebrasPeakingOverlay(
+    showZebras: Boolean,
+    showPeaking: Boolean,
+    telemetry: LiveTelemetryState
 ) {
+    if (!showZebras && !showPeaking) return
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        if (showZebras) {
+            telemetry.zebraPoints.forEach { pt ->
+                val px = pt.x * size.width
+                val py = pt.y * size.height
+                drawLine(
+                    color = Color(0xFFFF5252).copy(alpha = 0.85f),
+                    start = Offset(px - 4f, py - 4f),
+                    end = Offset(px + 4f, py + 4f),
+                    strokeWidth = 2f
+                )
+            }
+        }
+        if (showPeaking) {
+            telemetry.peakingPoints.forEach { pt ->
+                drawCircle(
+                    color = Color(0xFF00E5FF).copy(alpha = 0.8f),
+                    radius = 2.5f,
+                    center = Offset(pt.x * size.width, pt.y * size.height)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistogramPanel(telemetry: LiveTelemetryState, modifier: Modifier = Modifier) {
+    val primary = MaterialTheme.colorScheme.primary
+    FluentGlassPanel(
+        modifier = modifier.size(width = 114.dp, height = 50.dp),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(6.dp)
+        ) {
+            val bins = telemetry.histogram
+            val barW = size.width / bins.size
+            bins.forEachIndexed { idx, v ->
+                val bh = size.height * v.coerceIn(0f, 1f)
+                drawRect(
+                    color = primary.copy(alpha = 0.88f),
+                    topLeft = Offset(idx * barW, size.height - bh),
+                    size = Size((barW - 1f).coerceAtLeast(1f), bh)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RadarPiPPanel(
+    telemetry: LiveTelemetryState,
+    zoomLabel: String,
+    digitalScale: Float,
+    modifier: Modifier = Modifier
+) {
+    val fluent = LocalFluentColors.current
+    val primary = MaterialTheme.colorScheme.primary
+    FluentGlassPanel(
+        modifier = modifier.size(width = 90.dp, height = 114.dp),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            telemetry.radarThumbnail?.let { radarBmp ->
+                Image(
+                    bitmap = radarBmp.asImageBitmap(),
+                    contentDescription = "Radar en vivo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            val boxFraction = (1f / digitalScale).coerceIn(0.16f, 0.88f)
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val rw = size.width * boxFraction
+                val rh = size.height * boxFraction
+                drawRect(
+                    color = primary,
+                    topLeft = Offset((size.width - rw) / 2f, (size.height - rh) / 2f),
+                    size = Size(rw, rh),
+                    style = Stroke(2.dp.toPx())
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(fluent.panelBottomStrong)
+                    .padding(vertical = 3.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "RADAR $zoomLabel",
+                    color = primary,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoVuMeterPanel(
+    audioLevel: State<Float>,
+    isRecording: Boolean,
+    recordingSeconds: State<Int>,
+    modifier: Modifier = Modifier
+) {
+    FluentGlassPanel(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isRecording) {
+                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(Color.Red))
+                Spacer(modifier = Modifier.width(6.dp))
+                val seconds = recordingSeconds.value
+                Text(
+                    text = String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60),
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+            }
+            Text("VU", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp)
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .width(90.dp)
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.White.copy(alpha = 0.2f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(audioLevel.value.coerceIn(0.05f, 1f))
+                        .background(if (audioLevel.value > 0.85f) Color.Red else Color(0xFF66BB6A))
+                )
+            }
+        }
+    }
+}
+
+private data class Camera2Caps(
+    val manualExposure: Boolean,
+    val exposureRange: Range<Long>?,
+    val isoRange: Range<Int>?,
+    val minFocusDistance: Float,
+    val maxDigitalZoom: Float,
+    val zoomRatioRange: Range<Float>?
+)
+
+@OptIn(ExperimentalCamera2Interop::class)
+private fun readCamera2Capabilities(boundCamera: Camera): Camera2Caps {
     val cam2Info = Camera2CameraInfo.from(boundCamera.cameraInfo)
     val aeModes = cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
     val aeManual = aeModes?.contains(CameraMetadata.CONTROL_AE_MODE_OFF) == true
@@ -1815,7 +1951,12 @@ private fun readCamera2Capabilities(
     val isoRange = cam2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
     val minFocus = cam2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
     val maxDigitalZoom = cam2Info.getCameraCharacteristic(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
-    onCapabilities(aeManual, expRange, isoRange, minFocus, maxDigitalZoom)
+    val zoomRatioRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+    } else {
+        null
+    }
+    return Camera2Caps(aeManual, expRange, isoRange, minFocus, maxDigitalZoom, zoomRatioRange)
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
