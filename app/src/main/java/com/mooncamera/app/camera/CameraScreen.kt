@@ -162,6 +162,7 @@ import com.mooncamera.app.ui.components.formatZoomLabel
 import com.mooncamera.app.ui.components.performLightHaptic
 import com.mooncamera.app.ui.components.performTickHaptic
 import com.mooncamera.app.ui.theme.LocalFluentColors
+import com.mooncamera.app.update.UpdateCheckResult
 import com.mooncamera.app.update.UpdateChecker
 import com.mooncamera.app.update.UpdateInfo
 import kotlinx.coroutines.Dispatchers
@@ -260,6 +261,7 @@ fun CameraScreen(
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
+    var updateStatusIsError by remember { mutableStateOf(false) }
 
     // Presets
     var presets by remember { mutableStateOf(PresetStorage.loadPresets(context)) }
@@ -1692,11 +1694,21 @@ fun CameraScreen(
                         onClick = {
                             if (!isCheckingUpdate) {
                                 updateStatusMessage = null
+                                updateStatusIsError = false
                                 isCheckingUpdate = true
                                 coroutineScope.launch {
-                                    updateInfo = UpdateChecker.checkForUpdate()
-                                    if (updateInfo == null) {
-                                        updateStatusMessage = "Ya tienes la última versión instalada ✔"
+                                    when (val result = UpdateChecker.checkForUpdate()) {
+                                        is UpdateCheckResult.UpdateAvailable -> {
+                                            updateInfo = result.info
+                                        }
+                                        UpdateCheckResult.UpToDate -> {
+                                            updateStatusMessage = "Ya tienes la última versión instalada ✔"
+                                        }
+                                        is UpdateCheckResult.Error -> {
+                                            // Mostrar el fallo real (red, HTTP, permisos…) en la UI
+                                            updateStatusMessage = result.message
+                                            updateStatusIsError = true
+                                        }
                                     }
                                     isCheckingUpdate = false
                                 }
@@ -1709,7 +1721,11 @@ fun CameraScreen(
                         Text(
                             text = message,
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary
+                            color = if (updateStatusIsError) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
                         )
                     }
                 }

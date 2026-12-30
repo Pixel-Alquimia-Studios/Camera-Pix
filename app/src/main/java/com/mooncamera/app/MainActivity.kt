@@ -40,6 +40,7 @@ import androidx.core.content.ContextCompat
 import com.mooncamera.app.camera.CameraScreen
 import com.mooncamera.app.ui.UpdateAvailableDialog
 import com.mooncamera.app.ui.theme.MoonCameraTheme
+import com.mooncamera.app.update.UpdateCheckResult
 import com.mooncamera.app.update.UpdateChecker
 import com.mooncamera.app.update.UpdateInfo
 import kotlinx.coroutines.delay
@@ -57,10 +58,14 @@ class MainActivity : ComponentActivity() {
             var nightVision by remember { mutableStateOf(false) }
             var pendingUpdate by remember { mutableStateOf<UpdateInfo?>(null) }
 
-            // Chequeo silencioso de actualizaciones al abrir la app (falla sin ruido si no hay red).
+            // Chequeo silencioso de actualizaciones al abrir la app: solo muestra el diálogo si
+            // existe una versión más nueva; los fallos de red quedan silenciosos aquí.
             LaunchedEffect(Unit) {
                 delay(2500)
-                pendingUpdate = UpdateChecker.checkForUpdate()
+                val result = UpdateChecker.checkForUpdate()
+                if (result is UpdateCheckResult.UpdateAvailable) {
+                    pendingUpdate = result.info
+                }
             }
 
             MoonCameraTheme(nightVision = nightVision) {

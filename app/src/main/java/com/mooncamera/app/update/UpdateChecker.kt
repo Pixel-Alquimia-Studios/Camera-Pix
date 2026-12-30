@@ -5,9 +5,16 @@ import android.util.Log
 import com.mooncamera.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 /**
  * Describes a newer release available on GitHub.
@@ -20,12 +27,24 @@ data class UpdateInfo(
 )
 
 /**
- * Lightweight update checker against GitHub Releases (no external dependencies).
+ * Outcome of an update check. [Error] carries a human-readable message so the UI can show the
+ * real cause ("Sin conexión a internet", "Error HTTP 403"…) instead of pretending the app is
+ * up to date.
+ */
+sealed class UpdateCheckResult {
+    data class UpdateAvailable(val info: UpdateInfo) : UpdateCheckResult()
+    data object UpToDate : UpdateCheckResult()
+    data class Error(val message: String) : UpdateCheckResult()
+}
+
+/**
+ * Update checker against GitHub Releases (no external dependencies).
  *
- * Queries `releases/latest` on [RELEASES_API_URL] using HttpURLConnection on Dispatchers.IO,
- * compares [BuildConfig.VERSION_NAME] against the release `tag_name` and extracts the APK asset
- * download URL. Network errors, malformed payloads and 404s fail silently returning `null`
- * so callers never crash.
+ * Queries `releases/latest` on [RELEASES_API_URL] using HttpURLConnection on Dispatchers.IO with
+ * the mandatory GitHub API headers (User-Agent + Accept), compares [BuildConfig.VERSION_NAME]
+ * against the release `tag_name` (stripping the "v"/"V" prefix) and extracts the `.apk` asset
+ * download URL (falling back to the release `html_url`). Network errors, HTTP failures and parse
+ * errors are surfaced as [UpdateCheckResult.Error] with a readable message — never swallowed.
  */
 object UpdateChecker {
 
@@ -39,36 +58,58 @@ object UpdateChecker {
     private const val READ_TIMEOUT_MS = 10_000
 
     /**
-     * Returns [UpdateInfo] when a newer release exists, or `null` when the device is already
-     * up to date or the check could not be completed.
+     * Runs the check. Never throws: any failure is returned as [UpdateCheckResult.Error].
      */
     suspend fun checkForUpdate(
         currentVersion: String = BuildConfig.VERSION_NAME
-    ): UpdateInfo? = withContext(Dispatchers.IO) {
-        runCatching { fetchLatestRelease(currentVersion) }
-            .onFailure { Log.d(TAG, "Update check skipped: ${it.message}") }
-            .getOrNull()
+    ): UpdateCheckResult = withContext(Dispatchers.IO) {
+        try {
+            fetchLatestRelease(currentVersion)
+        } catch (e: Exception) {
+            Log.d(TAG, "Update check failed: ${e.message}")
+            UpdateCheckResult.Error(friendlyError(e))
+        }
     }
 
-    private fun fetchLatestRelease(currentVersion: String): UpdateInfo? {
+    private fun fetchLatestRelease(currentVersion: String): UpdateCheckResult {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL(RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = "GET"
+                // Mandatory GitHub API headers
                 setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "Camera-Pix-Android")
+                setRequestProperty("User-Agent", "Camera-Pix-App")
             }
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+
+            val code = connection.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                val hint = when (code) {
+                    403 -> " (límite de peticiones de la API de GitHub, reintenta en unos minutos)"
+                    404 -> " (release no publicado todavía)"
+                    else -> ""
+                }
+                return UpdateCheckResult.Error("Error HTTP $code$hint")
+            }
 
             val payload = connection.inputStream.bufferedReader().use { it.readText() }
-            val json = JSONObject(payload)
+            val json = try {
+                JSONObject(payload)
+            } catch (e: JSONException) {
+                return UpdateCheckResult.Error("Respuesta inválida de GitHub")
+            }
 
             val tagName = json.optString("tag_name").trim()
             val latestVersion = tagName.removePrefix("v").removePrefix("V")
-            if (latestVersion.isEmpty() || !isNewerVersion(latestVersion, currentVersion)) return null
+            if (latestVersion.isEmpty()) {
+                return UpdateCheckResult.Error("Respuesta inválida de GitHub (sin tag_name)")
+            }
+            if (!isNewerVersion(latestVersion, currentVersion)) {
+                return UpdateCheckResult.UpToDate
+            }
 
+            // Prefer the .apk asset; fall back to the release page if the asset is missing.
             var apkUrl = ""
             val assets = json.optJSONArray("assets")
             if (assets != null) {
@@ -81,16 +122,33 @@ object UpdateChecker {
                     }
                 }
             }
+            val releaseUrl = json.optString("html_url", REPO_URL).ifBlank { REPO_URL }
 
-            return UpdateInfo(
-                latestVersion = latestVersion,
-                releaseNotes = json.optString("body").orEmpty().trim(),
-                apkUrl = apkUrl,
-                releaseUrl = json.optString("html_url", REPO_URL).ifBlank { REPO_URL }
+            return UpdateCheckResult.UpdateAvailable(
+                UpdateInfo(
+                    latestVersion = latestVersion,
+                    releaseNotes = json.optString("body").orEmpty().trim(),
+                    apkUrl = apkUrl.ifBlank { releaseUrl },
+                    releaseUrl = releaseUrl
+                )
             )
+        } catch (e: IOException) {
+            return UpdateCheckResult.Error(friendlyError(e))
         } finally {
             connection?.disconnect()
         }
+    }
+
+    /**
+     * Maps low-level failures to short, actionable Spanish messages.
+     */
+    private fun friendlyError(e: Exception): String = when (e) {
+        is UnknownHostException -> "Sin conexión a internet"
+        is SocketTimeoutException -> "Tiempo de espera agotado"
+        is ConnectException -> "No se pudo conectar con GitHub"
+        is SocketException -> "Conexión bloqueada (¿falta el permiso de INTERNET?)"
+        is SSLException -> "Error de conexión segura (SSL)"
+        else -> "Error de red: ${e.message ?: e.javaClass.simpleName}"
     }
 
     /**
