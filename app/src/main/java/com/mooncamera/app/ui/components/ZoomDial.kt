@@ -5,8 +5,6 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -29,10 +27,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -157,15 +155,26 @@ fun buildZoomStops(minZoom: Float, maxZoom: Float): List<ZoomStop> {
     return picked.distinctBy { it.label }.sortedBy { it.ratio }
 }
 
+/** Rango (en norma logarítmica) dentro del cual la escala se "imanta" a un stop al arrastrar. */
+private const val SNAP_RANGE_NORM = 0.022f
+
+/** Rango de asentamiento tras la inercia: si el dial queda cerca de un stop, aterriza exacto. */
+private const val SETTLE_RANGE_NORM = 0.02f
+
 /**
- * Fluent Design semicircular zoom gauge (arc dial) that replaces the flat ruler.
- * - Acrylic dark translucent glass with blur sheen on Android 12+, subtle ~16% white border.
- * - Radial tick marks along the arc, rotating needle indicator and tappable stop labels
- *   generated dynamically from the real device range (0.6x, 1x, ... realMax).
- * - Direct angular dragging with spline-decay inertia and crisp haptic ticks.
- * - Scales logarithmically so ultra-wide, 1x, telephoto and max digital zoom all feel balanced.
- * - Zero heavy allocations during draw/drag for smooth 120fps on devices like Xiaomi 15T.
- * - Fully theme-aware: accent comes from MaterialTheme (astro red in Night Vision mode).
+ * Fluent Design rotating zoom dial (semicircular acrylic gauge).
+ *
+ * - The accent marker (triangle) is FIXED at the top center of the arc: what rotates when the
+ *   user drags is the graduated scale (radial ticks + labels), wheel-style.
+ * - Ticks and labels share the exact same logarithmic mapping (zoomToNorm → arc angle), and each
+ *   stop gets a dedicated long tick drawn with that same formula, so when a stop tick is centered
+ *   under the fixed marker the value is exactly that stop (1.0x, 2.0x, 10.0x…).
+ * - Tapping a label snaps to it with a spring animation; while dragging, a light magnetic snap
+ *   pulls the scale onto nearby stops and inertia settles on the closest one.
+ * - The live zoom readout sits above the fixed marker: no needle or line ever covers the labels.
+ * - Acrylic dark translucent glass with blur sheen on Android 12+, thin ~16% white border,
+ *   crisp haptic ticks and full Night Vision theming (accent comes from MaterialTheme).
+ * - Zero heavy allocations during draw/drag (TextMeasurer caches label layouts).
  */
 @Composable
 fun ZoomDial(
@@ -180,7 +189,7 @@ fun ZoomDial(
     val fluent = LocalFluentColors.current
     val scope = rememberCoroutineScope()
     val decay = rememberSplineBasedDecay<Float>()
-    val textMeasurer = rememberTextMeasurer(cacheSize = 24)
+    val textMeasurer = rememberTextMeasurer(cacheSize = 20)
 
     val safeMin = minZoom.coerceAtLeast(0.1f)
     val safeMax = maxZoom.coerceAtLeast(safeMin + 0.05f)
@@ -222,6 +231,36 @@ fun ZoomDial(
     val displayZoom = normToZoom(displayNorm, safeMin, safeMax)
     val tickColorBase = fluent.contentPrimary
 
+    val selectedLabelStyle = TextStyle(
+        fontSize = 10.5.sp,
+        fontWeight = FontWeight.Bold,
+        color = accentColor
+    )
+    val labelStyle = TextStyle(
+        fontSize = 10.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = tickColorBase.copy(alpha = 0.8f)
+    )
+
+    fun nearestStopWithin(norm: Float, tolerance: Float): ZoomStop? =
+        stops.filter { abs(it.normalized - norm) <= tolerance }.minByOrNull { abs(it.normalized - norm) }
+
+    fun animateToNorm(target: Float, finalValue: Float? = null) {
+        animJob?.cancel()
+        performLightHaptic(view)
+        animJob = scope.launch {
+            animNorm.animateTo(
+                targetValue = target,
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+            ) {
+                maybeEmitTickHaptic(value)
+                latestOnZoomChange(normToZoom(value, safeMin, safeMax))
+            }
+            lastHapticTick = (target * totalTicks).roundToInt()
+            latestOnZoomChange(finalValue ?: normToZoom(target, safeMin, safeMax))
+        }
+    }
+
     FluentGlassPanel(
         modifier = modifier
             .fillMaxWidth(0.86f)
@@ -231,76 +270,71 @@ fun ZoomDial(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(116.dp)
+                .height(136.dp)
                 .pointerInput(safeMin, safeMax) {
-                    // Tap: snap to the nearest labeled stop when close, otherwise jump to angle.
+                    // Tap on the rotating scale: snap to a stop label when close, otherwise jump
+                    // to the tapped angle with a spring animation.
                     detectTapGestures { position ->
                         val w = size.width.toFloat()
                         val h = size.height.toFloat()
                         val cx = w / 2f
                         val cy = h - 6.dp.toPx()
-                        val r = min(w / 2f - 6.dp.toPx(), h - 20.dp.toPx())
+                        val r = min(w / 2f - 6.dp.toPx(), h - 44.dp.toPx())
+                        if (position.y > cy + 4.dp.toPx()) return@detectTapGestures
 
                         val dx = position.x - cx
                         val dyUp = cy - position.y
                         val dist = hypot(dx, dyUp)
-                        if (dist < r * 0.45f || dist > r + 14.dp.toPx()) return@detectTapGestures
+                        if (dist < r * 0.45f || dist > r + 12.dp.toPx()) return@detectTapGestures
 
-                        var deg = Math.toDegrees(atan2(dyUp, dx).toDouble()).toFloat()
-                        if (deg < 0f) deg = if (dx >= 0f) 0f else 180f
-                        if (deg > 180f) deg = 180f
-                        val tapNorm = ((180f - deg) / 180f).coerceIn(0f, 1f)
+                        var phi = Math.toDegrees(atan2(dyUp, dx).toDouble()).toFloat()
+                        if (phi < 0f) phi = if (dx >= 0f) 0f else 180f
+                        if (phi > 180f) phi = 180f
 
-                        val nearest = stops.minByOrNull { abs(it.normalized - tapNorm) }
-                        if (nearest != null && abs(nearest.normalized - tapNorm) * 180f <= 9f) {
-                            animJob?.cancel()
-                            performLightHaptic(view)
-                            val target = nearest
-                            animJob = scope.launch {
-                                animNorm.animateTo(
-                                    targetValue = target.normalized,
-                                    animationSpec = spring(
-                                        dampingRatio = 0.86f,
-                                        stiffness = Spring.StiffnessMediumLow
-                                    )
-                                ) {
-                                    maybeEmitTickHaptic(value)
-                                    latestOnZoomChange(normToZoom(value, safeMin, safeMax))
-                                }
-                                lastHapticTick = (target.normalized * totalTicks).roundToInt()
-                                latestOnZoomChange(target.ratio)
-                            }
+                        // Value currently sitting under the tapped angle (scale rotates with the dial)
+                        val tappedNorm = (animNorm.value + (90f - phi) / 180f).coerceIn(0f, 1f)
+                        val stop = stops
+                            .filter { abs(it.normalized - tappedNorm) * 180f <= 7f }
+                            .minByOrNull { abs(it.normalized - tappedNorm) }
+                        if (stop != null) {
+                            animateToNorm(stop.normalized, stop.ratio)
                         } else {
-                            animJob?.cancel()
-                            animJob = scope.launch {
-                                animNorm.snapTo(tapNorm)
-                                maybeEmitTickHaptic(tapNorm)
-                                latestOnZoomChange(normToZoom(tapNorm, safeMin, safeMax))
-                            }
+                            animateToNorm(tappedNorm)
                         }
                     }
                 }
                 .pointerInput(safeMin, safeMax) {
-                    // Direct angular drag with inertia (velocity projected on the arc tangent).
+                    // Wheel-style drag: the scale follows the finger 1:1 around the arc center,
+                    // with inertia (velocity projected on the arc tangent) and magnetic snapping.
                     val velocityTracker = VelocityTracker()
+                    var anchorPhi = Float.NaN
+                    var anchorNorm = 0f
                     var lastPointerX = 0f
                     var lastPointerY = 0f
                     var lastDist = 0f
 
-                    fun pointerToNorm(x: Float, y: Float): Float? {
+                    fun pointerPhi(x: Float, y: Float): Float? {
                         val w = size.width.toFloat()
                         val h = size.height.toFloat()
                         val cx = w / 2f
                         val cy = h - 6.dp.toPx()
-                        val r = min(w / 2f - 6.dp.toPx(), h - 20.dp.toPx())
+                        val r = min(w / 2f - 6.dp.toPx(), h - 44.dp.toPx())
                         val dx = x - cx
                         val dyUp = cy - y
                         val dist = hypot(dx, dyUp)
-                        if (dist < r * 0.45f || dist > r + 14.dp.toPx()) return null
-                        var deg = Math.toDegrees(atan2(dyUp, dx).toDouble()).toFloat()
-                        if (deg < 0f) deg = if (dx >= 0f) 0f else 180f
-                        if (deg > 180f) deg = 180f
-                        return ((180f - deg) / 180f).coerceIn(0f, 1f)
+                        if (dist < r * 0.45f || dist > r + 16.dp.toPx()) return null
+                        var phi = Math.toDegrees(atan2(dyUp, dx).toDouble()).toFloat()
+                        if (phi < 0f) phi = if (dx >= 0f) 0f else 180f
+                        if (phi > 180f) phi = 180f
+                        return phi
+                    }
+
+                    fun anchorAt(x: Float, y: Float) {
+                        val phi = pointerPhi(x, y)
+                        if (phi != null) {
+                            anchorPhi = phi
+                            anchorNorm = animNorm.value
+                        }
                     }
 
                     detectDragGestures(
@@ -308,28 +342,21 @@ fun ZoomDial(
                             animJob?.cancel()
                             isInteracting = true
                             velocityTracker.resetTracking()
-                            val norm = pointerToNorm(startPosition.x, startPosition.y)
-                            if (norm != null) {
-                                scope.launch {
-                                    animNorm.snapTo(norm)
-                                    maybeEmitTickHaptic(norm)
-                                    latestOnZoomChange(normToZoom(norm, safeMin, safeMax))
-                                }
-                            }
+                            anchorPhi = Float.NaN
+                            anchorAt(startPosition.x, startPosition.y)
                         },
                         onDragEnd = {
                             val velocity = velocityTracker.calculateVelocity()
                             isInteracting = false
                             if (lastDist > 1f) {
                                 val w = size.width.toFloat()
-                                val h = size.height.toFloat()
                                 val dx = lastPointerX - w / 2f
-                                val dyUp = (h - 6.dp.toPx()) - lastPointerY
-                                val phi = atan2(dyUp, dx)
-                                val tangentX = -sin(phi)
-                                val tangentY = -cos(phi)
+                                val dyUp = (size.height - 6.dp.toPx()) - lastPointerY
+                                val phiRad = atan2(dyUp, dx)
+                                val tangentX = -sin(phiRad)
+                                val tangentY = -cos(phiRad)
                                 val angularVel = (velocity.x * tangentX + velocity.y * tangentY) / lastDist
-                                val normVelocity = -angularVel / PI.toFloat()
+                                val normVelocity = angularVel / PI.toFloat()
                                 animJob = scope.launch {
                                     if (abs(normVelocity) > 0.15f) {
                                         animNorm.animateDecay(
@@ -338,6 +365,24 @@ fun ZoomDial(
                                         ) {
                                             maybeEmitTickHaptic(value)
                                             latestOnZoomChange(normToZoom(value, safeMin, safeMax))
+                                        }
+                                    }
+                                    // Settle on the closest stop so values land exact (1.0x, 2.0x…)
+                                    if (!isInteracting) {
+                                        val settle = nearestStopWithin(animNorm.value, SETTLE_RANGE_NORM)
+                                        if (settle != null) {
+                                            animNorm.animateTo(
+                                                targetValue = settle.normalized,
+                                                animationSpec = spring(
+                                                    dampingRatio = 0.9f,
+                                                    stiffness = Spring.StiffnessMedium
+                                                )
+                                            ) {
+                                                maybeEmitTickHaptic(value)
+                                                latestOnZoomChange(normToZoom(value, safeMin, safeMax))
+                                            }
+                                            lastHapticTick = (settle.normalized * totalTicks).roundToInt()
+                                            latestOnZoomChange(settle.ratio)
                                         }
                                     }
                                 }
@@ -354,12 +399,21 @@ fun ZoomDial(
                             val w = size.width.toFloat()
                             val h = size.height.toFloat()
                             lastDist = hypot(lastPointerX - w / 2f, (h - 6.dp.toPx()) - lastPointerY)
-                            val norm = pointerToNorm(change.position.x, change.position.y)
-                            if (norm != null) {
-                                scope.launch {
-                                    animNorm.snapTo(norm)
-                                    maybeEmitTickHaptic(norm)
-                                    latestOnZoomChange(normToZoom(norm, safeMin, safeMax))
+
+                            if (anchorPhi.isNaN()) anchorAt(change.position.x, change.position.y)
+                            val phi = pointerPhi(change.position.x, change.position.y)
+                            if (phi != null && !anchorPhi.isNaN()) {
+                                val delta = phi - anchorPhi
+                                // Skip frames where the pointer crosses the below-horizon seam
+                                if (abs(delta) <= 120f) {
+                                    var target = (anchorNorm + delta / 180f).coerceIn(0f, 1f)
+                                    // Light magnetic snap onto nearby stops while dragging
+                                    nearestStopWithin(target, SNAP_RANGE_NORM)?.let { target = it.normalized }
+                                    scope.launch {
+                                        animNorm.snapTo(target)
+                                        maybeEmitTickHaptic(target)
+                                        latestOnZoomChange(normToZoom(target, safeMin, safeMax))
+                                    }
                                 }
                             }
                         }
@@ -372,12 +426,19 @@ fun ZoomDial(
                 val h = size.height
                 val cx = w / 2f
                 val cy = h - 6.dp.toPx()
-                val r = min(w / 2f - 6.dp.toPx(), h - 20.dp.toPx())
+                val r = min(w / 2f - 6.dp.toPx(), h - 44.dp.toPx())
                 val currentNorm = animNorm.value
+                val radPerDeg = PI.toFloat() / 180f
 
-                // Outer track: fine translucent arc (dome)
+                // Angle (degrees, math convention y-up) of a scale value under the current rotation.
+                // Shared by texture ticks, stop ticks and labels so they stay perfectly aligned.
+                // 90° = top center = fixed marker. Min zoom sits left, max zoom right.
+                fun scalePhi(norm: Float): Float = 90f + (norm - currentNorm) * 180f
+                fun edgeFade(phi: Float): Float = (min(phi, 180f - phi) / 14f).coerceIn(0f, 1f)
+
+                // Track: fine translucent white semicircle
                 drawArc(
-                    color = tickColorBase.copy(alpha = 0.18f),
+                    color = tickColorBase.copy(alpha = 0.16f),
                     startAngle = 180f,
                     sweepAngle = 180f,
                     useCenter = false,
@@ -386,94 +447,103 @@ fun ZoomDial(
                     style = Stroke(width = 1.2.dp.toPx(), cap = StrokeCap.Round)
                 )
 
-                // Radial graduated ticks from left (min) to right (max)
+                // Graduated texture ticks (uniform in norm space) rotating with the scale
                 for (i in 0..totalTicks) {
                     val tickNorm = i.toFloat() / totalTicks
-                    val phiRad = PI.toFloat() * (1f - tickNorm)
+                    val phi = scalePhi(tickNorm)
+                    if (phi < -1f || phi > 181f) continue
+                    val fade = edgeFade(phi)
+                    val phiRad = phi * radPerDeg
                     val dirX = cos(phiRad)
                     val dirY = -sin(phiRad)
 
                     val isMajor = i % 6 == 0
                     val isMedium = i % 3 == 0
                     val len = when {
-                        isMajor -> 15.dp.toPx()
-                        isMedium -> 10.dp.toPx()
+                        isMajor -> 14.dp.toPx()
+                        isMedium -> 9.5.dp.toPx()
                         else -> 6.dp.toPx()
                     }
-                    val outer = Offset(cx + dirX * r, cy + dirY * r)
-                    val inner = Offset(cx + dirX * (r - len), cy + dirY * (r - len))
-
                     val nearCurrent = abs(tickNorm - currentNorm) < 1f / (totalTicks * 2f)
                     val color = if (nearCurrent) {
                         accentColor
                     } else {
-                        tickColorBase.copy(alpha = if (isMajor) 0.85f else if (isMedium) 0.55f else 0.35f)
+                        val baseAlpha = if (isMajor) 0.85f else if (isMedium) 0.55f else 0.35f
+                        tickColorBase.copy(alpha = baseAlpha * fade)
                     }
-
                     drawLine(
                         color = color,
-                        start = inner,
-                        end = outer,
+                        start = Offset(cx + dirX * (r - len), cy + dirY * (r - len)),
+                        end = Offset(cx + dirX * r, cy + dirY * r),
                         strokeWidth = if (isMajor) 2.dp.toPx() else if (isMedium) 1.4.dp.toPx() else 1.dp.toPx(),
                         cap = StrokeCap.Round
                     )
                 }
 
-                // Needle indicator rotating from the arc center
-                val needlePhi = PI.toFloat() * (1f - currentNorm)
-                val nDirX = cos(needlePhi)
-                val nDirY = -sin(needlePhi)
-                drawLine(
-                    color = accentColor,
-                    start = Offset(cx + nDirX * (r * 0.5f), cy + nDirY * (r * 0.5f)),
-                    end = Offset(cx + nDirX * (r - 1.dp.toPx()), cy + nDirY * (r - 1.dp.toPx())),
-                    strokeWidth = 2.6.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-
-                // Stop labels rendered along the arc (selected stop highlighted in accent)
-                val labelR = r - 26.dp.toPx()
+                // Long stop ticks + labels: EXACTLY the same scalePhi formula as the tick grid,
+                // so each label is glued to its own long tick and lands exactly on the marker.
+                val labelR = r - 25.dp.toPx()
                 for (stop in stops) {
-                    val phiRad = PI.toFloat() * (1f - stop.normalized)
+                    val phi = scalePhi(stop.normalized)
+                    if (phi < 2f || phi > 178f) continue
+                    val fade = edgeFade(phi)
+                    val phiRad = phi * radPerDeg
                     val dirX = cos(phiRad)
                     val dirY = -sin(phiRad)
-                    val pos = Offset(cx + dirX * labelR, cy + dirY * labelR)
-                    val isSelected = abs(displayZoom - stop.ratio) / stop.ratio.coerceAtLeast(1f) < 0.08f
+                    val isSelected = abs(stop.normalized - currentNorm) < 0.004f
+
+                    drawLine(
+                        color = if (isSelected) accentColor else tickColorBase.copy(alpha = 0.92f * fade),
+                        start = Offset(cx + dirX * (r - 19.dp.toPx()), cy + dirY * (r - 19.dp.toPx())),
+                        end = Offset(cx + dirX * r, cy + dirY * r),
+                        strokeWidth = 2.2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+
                     val layout = textMeasurer.measure(
                         text = stop.label,
-                        style = TextStyle(
-                            fontSize = 10.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                            color = if (isSelected) accentColor else tickColorBase.copy(alpha = 0.72f)
-                        )
+                        style = if (isSelected) selectedLabelStyle else labelStyle
                     )
                     drawText(
                         textLayoutResult = layout,
                         topLeft = Offset(
-                            pos.x - layout.size.width / 2f,
-                            pos.y - layout.size.height / 2f
-                        )
+                            cx + dirX * labelR - layout.size.width / 2f,
+                            cy + dirY * labelR - layout.size.height / 2f
+                        ),
+                        alpha = fade
                     )
                 }
-            }
 
-            // Floating live zoom badge centered under the arc apex (needle-free zone)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 14.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(fluent.panelBottomStrong)
-                    .border(0.8.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
-                    .padding(horizontal = 10.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = formatZoomLabel(displayZoom),
+                // FIXED marker: accent triangle pinned at the top center of the arc
+                val apexY = cy - r
+                val triHalf = 6.5.dp.toPx()
+                val triTop = apexY - 15.dp.toPx()
+                val marker = Path().apply {
+                    moveTo(cx - triHalf, triTop)
+                    lineTo(cx + triHalf, triTop)
+                    lineTo(cx, apexY - 2.dp.toPx())
+                    close()
+                }
+                drawPath(marker, accentColor)
+                drawLine(
                     color = accentColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
+                    start = Offset(cx, apexY),
+                    end = Offset(cx, apexY + 4.dp.toPx()),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
                 )
             }
+
+            // Live zoom readout above the fixed marker — clearly visible, never covered
+            Text(
+                text = formatZoomLabel(displayZoom),
+                color = accentColor,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 1.dp)
+            )
         }
     }
 }
